@@ -14,6 +14,9 @@ if ([string]::IsNullOrWhiteSpace($ActorsInclude)) {
 if ([string]::IsNullOrWhiteSpace($BridgeInclude)) {
     $BridgeInclude = [IO.Path]::GetFullPath((Join-Path $repo '../../06_分支和发布准备/GakuMotion-20261126-发布校验/tools/GakuBurstBridge/include'))
 }
+if (!(Test-Path -LiteralPath (Join-Path $BridgeInclude 'GbbEvaluationTrace.h') -PathType Leaf)) {
+    Write-Warning 'Building with the public GakuBurstBridge ABI. Native Stage Swing overrides and probes will be unavailable.'
+}
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
     $OutputRoot = Join-Path $repo 'build'
 }

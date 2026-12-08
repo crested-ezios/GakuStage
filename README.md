@@ -88,6 +88,8 @@
 ```
 编译产物默认输出到 `build/native/GakuStage.dll`。
 
+可用 `-ActorsInclude` 和 `-BridgeInclude` 指定配套接口头文件目录，用 `-PortableVisualStudio` 指定 MSVC 安装路径。使用公开的 GakuBurstBridge 头文件即可构建外部舞台与 MCP。带有 `GbbEvaluationTrace.h` 的配套 Bridge 头文件可额外启用 GakuStage 原生演出的 Swing 时钟、物理接管和探针功能。
+
 ### 2. 构建前端面板（`GakuStage.UI`）
 ```powershell
 node tools/build-panel.mjs

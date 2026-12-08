@@ -10,12 +10,16 @@
 #include "StagePupilControl.hpp"
 #include "StageActorParameters.hpp"
 #include "StageVirtualActorEffect.hpp"
-#include "StageSwingProbe.hpp"
-#include "StageFirstEvaluation.hpp"
 #include "StagePhotographyPlayback.hpp"
 #include "StagePhotographySettling.hpp"
+#if __has_include(<GbbEvaluationTrace.h>)
+#include "StageSwingProbe.hpp"
+#include "StageFirstEvaluation.hpp"
 #include "StageSwingTime.hpp"
 #include "StageMotionBridge.hpp"
+#else
+#include "StagePublicBridge.hpp"
+#endif
 #include "UnityStageRuntime.hpp"
 #include "ActorLayout.hpp"
 #include "ActorProportion.hpp"
