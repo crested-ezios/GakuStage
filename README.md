@@ -14,6 +14,10 @@
   <img src="https://img.shields.io/badge/host-GakuLoader-8b5cf6?style=flat-square" alt="GakuLoader" />
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a> | <a href="README.ja.md">日本語</a>
+</p>
+
 ---
 
 ## ✨ 这是什么
