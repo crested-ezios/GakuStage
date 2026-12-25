@@ -10,12 +10,43 @@ page.setDefaultTimeout(3000)
 const assert=require('assert')
 await page.addInitScript(snapshot=>{
  let receiver
+ window.swing=(route,run='one',mismatch=false)=>{
+   snapshot.gameRunId=run
+   snapshot.swingRuntime={route,service:route!=='idle',localify:true,fix:1,mismatch}
+ }
  window.chrome.webview={addEventListener(_,f){receiver=f},postMessage({method,params,id}){
    if(method==='stage.frameRate')Object.assign(snapshot.frameRate,params,{overridden:true,fallback:params.mode==="game"})
    queueMicrotask(()=>receiver({data:{type:'response',ok:true,id,result:structuredClone(snapshot)}}))
  }}
 },{mountStatus:1,frameRate:{mode:'60',fsr:0,ssaa:0,fsrSharp:30},antialiasing:{mode:'game'}})
 await page.goto('http://localhost/index.html')
+const notice=page.locator('#swing-notice')
+const update=async(route,run,mismatch,label)=>{
+ await page.evaluate(args=>window.swing(...args),[route,run,mismatch])
+ await page.waitForFunction(label=>document.querySelector('#swing-owner').textContent===label,label)
+}
+await update('legacy','one',false,'Stage 设置优先')
+assert.match(await notice.textContent(),/Localify/)
+await update('idle','one',false,'仅影响舞台演员')
+assert.equal(await notice.textContent(),'')
+await update('policy','one',false,'Stage 设置优先')
+assert.equal(await notice.textContent(),'')
+await page.reload()
+await update('legacy','one',false,'Stage 设置优先')
+assert.equal(await notice.textContent(),'')
+for(let i=0;i<2;i++){
+ await update('conflict','one',false,'物理协调失败')
+ assert.match(await notice.textContent(),/无法取得/)
+ await update('policy','one',true,'物理设置未完全生效')
+ assert.match(await notice.textContent(),/未完全/)
+ await update('policy','one',false,'Stage 设置优先')
+ assert.equal(await notice.textContent(),'')
+}
+await update('idle','two',false,'仅影响舞台演员')
+await update('legacy','two',false,'Stage 设置优先')
+assert.match(await notice.textContent(),/Localify/)
+await update('idle','two',false,'仅影响舞台演员')
+console.log('PASS notice lifecycle and live panel labels')
 for(const width of [880,385,320]){
  await page.setViewportSize({width,height:850})
  await page.locator('#cap-toggle').click()
@@ -47,12 +78,21 @@ for(const width of [880,385,320]){
  await toggle('wind',2)
  await page.locator('#swing-percent').press('Home')
  await toggle('wind',0)
- await toggle('physics',0)
+ await toggle('physics',3)
+ assert(await page.locator('#swing-warm').isDisabled())
+ assert(await page.locator('#swing-interpolate').isEnabled())
+ assert.equal(await page.locator('#swing-target').textContent(),'≤60 Hz')
+ await toggle('physics',2)
+ assert(await page.locator('#swing-fixed').isHidden())
+ for(const id of ['warm','interpolate']){
+  assert(await page.locator('#swing-'+id).isDisabled())
+  assert(!await page.locator('#swing-'+id).isChecked())
+ }
  const tray=await page.locator('#cap-tray').boundingBox()
  assert(tray.x>=0 && tray.x+tray.width<=width && tray.y>=0,JSON.stringify(tray))
  await page.keyboard.press('Escape')
  assert(await page.locator('#cap-tray').isHidden())
- for(const [trayId,count] of [['cap',2],['aa',5],['resource',3]]){
+ for(const [trayId,count] of [['cap',2],['aa',5],['resource',4]]){
   await page.locator('#'+trayId+'-toggle').click()
   const panel=page.locator('#'+trayId+'-tray')
   const rect=await panel.boundingBox()

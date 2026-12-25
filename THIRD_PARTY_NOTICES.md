@@ -1,0 +1,31 @@
+
+
+# GakuStage 来源与许可
+
+项目代码采用 AGPL-3.0-only。对应源码和构建脚本见 https://github.com/54yq/GakuStage/releases 中与安装包同版本的标签。下列组件保留各自授权。安装后在 GakuStage/licenses 下按原路径查阅全文。
+
+| 来源 | 用途和授权 |
+|---|---|
+| https://github.com/crested-ezios/GakuMotion | 插件接口与轨道实现，MIT，见 include/GakuMotion-LICENSE.txt |
+| https://github.com/crested-ezios/GakuBurstBridge | 早期桥接接口，MIT，基线和声明见 include/burst-bridge/NOTICE 和 LICENSE |
+| https://github.com/54yq/GakuActors | camera-core/src/host 相机输入及窗口查找改编，GPLv3，见 src/CameraInput-LICENSE.txt。与 AGPLv3 代码按双方第 13 条组合 |
+| https://github.com/facebook/react | React、React DOM、Scheduler，MIT，版本见 package-lock.json，全文见 licenses 下对应组件目录 |
+| ScreenshotManager Contributors | StagePhoto 使用 include/ScreenshotManager/WicImageWriter.hpp，MIT，见同目录 LICENSE |
+| VideoExporter Contributors | StageMovie 改编 include/VideoExporter/FfmpegPipeline.hpp，MIT，见同目录 LICENSE |
+| NVIDIA | nvEncodeAPI.h 头文件许可见 licenses/NVIDIA.txt，不涵盖驱动或 SDK 其他内容 |
+| GakuLoader Contributors · https://github.com/Gaku-Mod-Tools/GakuLoader/tree/2d8a1bd86e333110b439ccdfae220b9e84896c81/include | GakuSwingPhysics.h、GakuSwingPolicy.h 公共 ABI 头文件，保留接口，MIT 全文见 licenses/GakuLoader-API-MIT.txt。Stage 独立实现宿主调用和优先级管理 |
+| chinosk、Abstergo_Ezios 与 gkms-localify-dmm 贡献者 · https://gitee.com/Abstergo_Ezios/gkms-localify-dmm/tree/c5b5f314c8974cefa40ce823795756f32945b2c2 | 3.6.3+gaku.1 及本机 2026-12-15 Stage 修正版的 src/GakumasLocalify/SwingPhysicsFix.cpp、SwingOutput.cpp/.hpp、StageSwingScope.hpp。2026-12-20 移植到 src/swing，改用 Stage 元数据和 Loader 生命周期，仅保留舞台固定步进、插值、绑定修复和入口识别。GPLv3 代码按第 13 条与 AGPLv3 组合，原许可见 licenses/Localify-GPL.txt |
+
+Python、压缩库、FFmpeg 和 vgmstream 按实际随包版本使用各工具目录中的独立许可。游戏资源不属于项目授权范围。
+
+## 2026-12-20 · 2.0.7 考试舞台与配乐
+
+参考 [vertesan/gakumasu-diff](https://github.com/vertesan/gakumasu-diff) 中 ProduceGroup、ProduceStepAuditionMotion、ProduceStepAuditionCharacterBgm 的模式、动作及配乐对应事实，具体文件版本见 [考试舞台资源核对](docs/考试舞台资源.md)。本地脚本独立实现，未复制其程序或分发原表。游戏资源仅供本机核对，本次不随源码分发。
+
+## 2026-12-21 · 2.0.9 考试音源与首次绑定
+
+本地准备脚本 tools/prepare_exam_music.py 调用 [vgmstream 团队的 CLI](https://github.com/vgmstream/vgmstream/releases/tag/r2117) r2117，读取本机 AWB 流。使用原工具，未修改或复制其源码。CLI 与本地解码音频均不随本次代码分发。原版权与许可见工具目录 COPYING。
+
+## 可选的本地歌词数据
+
+chinosk6 与 GakumasTranslationData 贡献者，https://github.com/chinosk6/GakumasTranslationData/releases/tag/v2.3.78 。以 GakumasTranslationData.zip 中 local-files/genericTrans/genericTrans/lyrics/srt_*.json 验证兼容性。src/LocalifyLyrics.hpp 独立实现格式读取，通过本机 Localify 的 resource-index.json 选择用户已安装的资源。未引入仓库代码，未取得新增歌词包的再分发授权，下载包与对比明细不随 Stage 发布。

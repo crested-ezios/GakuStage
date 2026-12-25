@@ -2,14 +2,14 @@
 <h1 align="center">GakuStage</h1>
 <p align="center">《学园偶像大师》摄影模式的 3D Live 舞台插件 · Windows x64 · GakuLoader</p>
 <p align="center">
-  <a href="https://github.com/54yq/GakuStage/releases/tag/v2.0.0"><img alt="GakuStage v2.0.0" src="https://img.shields.io/badge/GakuStage-v2.0.0-5277d7"></a>
+  <a href="https://github.com/54yq/GakuStage/releases/tag/v2.1.1"><img alt="GakuStage v2.1.1" src="https://img.shields.io/badge/GakuStage-v2.1.1-5277d7"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2476b9">
   <img alt="Native Live" src="https://img.shields.io/badge/Live-Native-7662bd">
   <a href="https://www.bilibili.com/video/BV1d4UFzeEjk/"><img alt="4K 120 FPS" src="https://img.shields.io/badge/4K-120%20FPS-ce568c"></a>
 </p>
 <p align="center">
-  <a href="https://github.com/54yq/GakuStage/releases/download/v2.0.0/GakuStage-v2.0.0-minimal.zip"><b>下载 2.0.0 精简包 · 272 MiB</b></a> ·
-  <a href="#下载与安装">安装与升级</a> · <a href="#第一次播放-live">快速上手</a> · <a href="#拍摄与输出">拍摄教程</a> · <a href="https://github.com/54yq/GakuStage/releases/tag/v2.0.0">更新说明</a>
+  <a href="https://github.com/54yq/GakuStage/releases/download/v2.1.1/GakuStage-v2.1.1-minimal.zip"><b>下载 2.1.1 精简包 · 263 MiB</b></a> ·
+  <a href="#下载与安装">安装与升级</a> · <a href="docs/安装实例.md">安装实例</a> · <a href="#第一次播放-live">快速上手</a> · <a href="#考试舞台与结局舞台">考试与结局</a> · <a href="#拍摄与输出">拍摄教程</a> · <a href="https://github.com/54yq/GakuStage/releases/tag/v2.1.1">更新说明</a>
 </p>
 
 GakuStage 让你在摄影模式里重新排演一场 Live。你可以保留原曲的运镜、站位和舞台效果，只换一位演唱者；也可以停在喜欢的动作上，绕到舞台侧面重新构图，拍一张照片，或把整首演出导出成带双语歌词的 MV。
@@ -23,16 +23,41 @@ GakuStage 让你在摄影模式里重新排演一场 Live。你可以保留原�
 </table>
 <p align="center"><sub>点击封面前往哔哩哔哩。实际可选清晰度与帧率以播放器显示为准。</sub></p>
 
-## 走进 GakuStage 2.0
+## 2.1.1 更新了什么
+
+- **演出物理**　Live 默认使用游戏原生物理。新增 60 Hz 上限模式，遇到长帧时不补算落下的物理步数。
+- **双语歌词**　优先读取本机 Localify 当前启用的汉化资源，按曲目区分同一句歌词的不同译法。舞台预览和离线输出会自动缩放过宽的歌词，去掉游戏内的字号和换行标记。
+- **摄影人物**　识别 GakuActors 外部人物名称，统一人物计数。未参与演出的人物暂停动画，换绑前恢复。
+- **连续播放**　灯光和独立舞台轨道停在末帧时不再反复校时。切镜后归还临时纹理，并修正虚拟演员材质的回收方式。
+
+### 2.1.0 新增的舞台
+
+**想拍角色的待机动作，选「考试舞台」。想完整播放一首结局曲，选「结局舞台」。** 从 2.0.5 升级后，原来在结局版本里找场地的操作改到了舞台库。两种演出各自保留播放和循环逻辑。
+
+- **考试舞台**　新增独立分区，集中展示「初」学园中庭、NIA 的五处场地和 H.I.F 决赛主舞台。载入后可换人、选动作 A–D、调站位，并从 15 首原版考试配乐中选曲。拖动配乐进度条只改变音乐位置，角色动作继续循环。
+- **结局演出**　共用同一条时间轴的版本可以原地换人、换唱。切到独立演出时重新载入对应场景，避免沿用上一场的动作或镜头。
+- **摄影与声音**　卸载舞台时通过游戏的摄影场景加载器恢复原房间。隐藏未接管的角色时同步处理投影，减少地面残影。考试配乐使用游戏原生播放器，避免摄影背景音与考试音乐重叠。
+- **面板与播放**　刷新按钮左侧显示「场景未连接」或「场景已连接」。黄灯时悬停可查看进入方式，绿灯表示摄影场景可用，仍需选择舞台载入。修正时长角标和封面切换按钮遮挡，减少连续播放时重复查找镜头与景深组件的开销。
+
+[跟着实例试播、换曲和换人](docs/安装实例.md) · [七个场地与配乐对照](docs/考试舞台资源.md)
+
+## 走进 GakuStage
 
 ### 让原曲带着舞台一起演出
 
 2.0 以游戏原生 Live 为播放基础。人物动作、表情与口型、镜头切换、灯光、特效和舞台屏幕跟随演出进度。想看清一次转身时发梢和裙摆的变化，可以在时间轴上来回定位，保留原曲风场，再切换机位观察。
 
-- **舞台库**　按全员、角色个人曲、组合曲、独立舞台或结局舞台浏览。支持搜索曲名、角色或 ID，在封面网格和列表间切换，也可以只看收藏。
+- **舞台库**　按全员、角色个人曲、组合曲、考试舞台或结局舞台浏览。支持搜索曲名、角色或 ID，在封面网格和列表间切换，也可以只看收藏。
 - **多人排演**　将摄影角色分配到不同角色位。先沿用原曲队形，再按需要调整左右、高度、前后和转向。换人后仍可还原站位。
 - **演唱版本**　支持换唱的曲目可以单独选音源，也可以让选人操作自动切换演唱者。表情和口型来源可按演出提供的选项调整。
 - **舞台效果**　按曲目查看灯光、特效、实体屏幕等轨道。拍人物特写时，可以单独关闭影响构图的效果，保留其他舞台演出。
+
+### 考试舞台与结局舞台
+
+进入 **舞台库 → 内置舞台** 后，按拍摄目的选择分区。
+
+- **考试舞台**　进入摄影模式，打开 **舞台库 → 内置舞台 → 考试舞台**。在「初」、NIA 和 H.I.F 共 7 个入口中选择场地，先选配乐再载入。首次载入会尝试自动绑定一位摄影角色。到控制台可手动换人，选择循环动作 A–D 和站位，可开启自由视角。中庭默认无配乐。载入后在控制台的音源下拉框切换 15 首考试配乐或选择「无配乐」，无需卸载。详见 [考试舞台、站位与配乐对照](docs/考试舞台资源.md)。
+- **结局舞台**　选择曲目和结局版本，按原演出加载角色动作、歌曲和镜头。例如《Campus mode!!》结局 01 和 NIA 可共用场景，但选择结局会播放歌曲演出。结局菜单不再提供单独载入场景的选项。
 
 ### 从原曲镜头切到自己的机位
 
@@ -40,36 +65,66 @@ GakuStage 让你在摄影模式里重新排演一场 Live。你可以保留原�
 
 在 **帧率与画质** 中，可以调整帧率上限、抗锯齿、SSAA 超采样或 FSR 1.0。角色物理可查看实际采样频率，风场可选原曲、关闭或自定义。第一次播放建议保留原曲设置，等机位确定后再比较画质选项。
 
+打开 **帧率与画质 → 角色物理** 选择舞台演员的摆动方式。默认「游戏原生」由游戏推进物理，保留风场和必要的绑定修复。旧版「自动 60 Hz」升级后使用原生，已选的固定步进保持不变。选择保存在 `GakuLoader/Configs/gakustage/FrameRate.json`。
+
+「上限 60 Hz」只限制物理，画面可超过 60 FPS。低帧时每帧最多推进一次，不补步、不跳转预热。高帧时可开启姿态插值。「固定步进」可设 15–240 Hz，低帧时可能在同一帧补算多次。启用跳转预热时会额外计算 3 步。使用不支持上限模式的旧版物理接口时会请求原生并提示设置偏差。
+
+同时启用 Localify 时，Stage 会提示控制方式，优先对已绑定的舞台角色应用 Stage 设置，不改写 Localify 配置。卸载舞台会释放控制。如果提示协调失败，说明当前插件组合无法安全共享物理入口，Stage 不会重复计算。请检查 Loader 和物理插件版本。
+
 ### 照片、实时录像与离线成片
 
 **拍摄** 页可以预览并保存同一帧的原图，也能按时间区间录像。离线导出支持 60 / 120 FPS，可用 4K 输出，并直接使用当前演唱版本的歌曲原声。歌词、黑边和声音来源可以按成片用途选择。导出文件名会标明视频编码格式和编码后端，方便比较不同设置。
 
 ## 下载与安装
 
-**[下载 GakuStage 2.0.0 精简包](https://github.com/54yq/GakuStage/releases/download/v2.0.0/GakuStage-v2.0.0-minimal.zip)** · [旧目录清理工具](https://github.com/54yq/GakuStage/releases/download/v2.0.0/GakuStage-CleanLegacy.exe)
+**[下载 GakuStage 2.1.1 精简包](https://github.com/54yq/GakuStage/releases/download/v2.1.1/GakuStage-v2.1.1-minimal.zip)** · [旧目录清理工具](https://github.com/54yq/GakuStage/releases/download/v2.1.1/GakuStage-CleanLegacy.exe)
 
-1. 完全退出游戏。首次使用请先安装 [Windows x64 版 GakuLoader](https://github.com/Gaku-Mod-Tools/GakuLoader/releases/latest)。已有旧版请先备份插件与个人配置。
-2. 将精简包完整解压到游戏目录下的 `GakuLoader/plugins/`。确认目录结构如下，避免多套一层压缩包同名文件夹。
-3. 启动游戏，进入摄影模式，从 GakuLoader 打开 **GakuStage**。
+### 第一次安装
+
+先完全退出游戏。在 DMM 版游戏目录找到 `gakumas.exe`，以它所在的文件夹为游戏根目录。下面两个压缩包的解压位置不同。
+
+| 下载内容 | 放置位置 | 完成后检查 |
+| --- | --- | --- |
+| [GakuLoader Windows x64](https://github.com/Gaku-Mod-Tools/GakuLoader/releases/latest) | 游戏根目录 | `version.dll`、`WebView2Loader.dll` 与 `gakumas.exe` 同级 |
+| 上方的 `GakuStage-v2.1.1-minimal.zip` | 游戏根目录下的 `GakuLoader\plugins\`，没有就新建 | `GakuStage.dll` 与整个 `GakuStage` 文件夹同级 |
+
+请下载 Release 的 **Assets** 中带有 `minimal.zip` 的文件。GitHub 自动生成的 `Source code` 只供开发使用。解压后保留全部文件，目录应如下所示（仅列出部分内容）。
 
 ```text
-GakuLoader/
-└── plugins/
-    ├── GakuStage.dll
-    └── GakuStage/
-        ├── Prepare/
-        ├── Tools/
-        │   ├── FFmpeg/
-        │   └── AudioDecoder/
-        └── NativeAudio.json
+游戏目录/
+├── gakumas.exe
+├── version.dll
+├── WebView2Loader.dll
+└── GakuLoader/
+    └── plugins/
+        ├── GakuStage.dll
+        └── GakuStage/
+            ├── UI/index.html
+            ├── Assets/
+            ├── Prepare/
+            ├── Tools/
+            └── NativeAudio.json
 ```
 
-上图只列出部分文件。请保留包内其他目录。精简包已包含原声解码与视频编码工具，无需另装 Python 或 FFmpeg。首次接入时，缺少的游戏资源会通过游戏下载器补齐，请保持联网。
+从 DMM 启动游戏，按 **F1** 打开 GakuLoader，确认能看到 **GakuStage 2.1.1**。进入摄影模式后打开 **舞台库 → 内置舞台**，选一首歌，点击 **载入舞台**。首次准备需要联网补齐缺失资源。精简包已带原声解码、视频编码及资源准备工具，无需另装 Python 或 FFmpeg。播放内置 Live 无需先安装或升级 GakuMotion。
 
-- **从 1.5.0 / 1.5.1 升级**　合并目录并覆盖同名文件，保留个人配置和游戏缓存。无需运行清理工具。
-- **更早的旧版布局**　若 plugins 下还留有 `GakuStage.Assets`、`GakuStage.UI` 或 `GakuStage.ExternalStage` 等独立目录，请先备份，使用上方清理工具处理残留，再解压新版。
+[按实际路径一步步安装、试播和排错](docs/安装实例.md) · [第一次播放 Live](#第一次播放-live)
+
+### 升级与资源修补
+
+完全退出游戏，备份现有插件、个人配置和自备资源。使用 1.5.0、1.5.1 或 2.0.x 标准目录时，把新版精简包解压到原来的 `GakuLoader\plugins\`，合并文件夹并覆盖同名文件。保留游戏缓存，DLL 和 UI 一起更新。
+
+若仍有独立的 `GakuStage.Assets`、`GakuStage.UI` 或 `GakuStage.ExternalStage` 目录，请先备份，再使用上方旧目录清理工具处理残留，最后解压新版。首次安装或已使用标准目录时跳过清理工具。
+
+在「资源管理」里，选择「当前舞台资源修补」可以重新载入当前或上次加载失败的内置演出。没有选中舞台时按钮为灰色。「全游戏资源修补」会检查全部内置舞台依赖，显示缺失或损坏的资源数量和预计下载总量。点击「确认下载」后才开始补齐，取消不会下载。
+
+### 提示找不到摄影背景怎么办？
+
+请先校验游戏资源完整性，补齐缺失文件，再退出并重新进入摄影模式。Stage 的「全游戏资源修补」只检查内置舞台依赖，可能覆盖不到游戏摄影背景。若仍然失败，请附上载入时间、所选背景和 `gakuloader.log` 中 `PhotographyLayout`、`mount blocked` 附近的日志。
 
 ## 第一次播放 Live
+
+第一次使用可先跟着[安装实例](docs/安装实例.md)完成从解压到首次载入的检查。
 
 1. 进入 **舞台库 → 内置舞台**，搜索曲名，选择舞台并接入。第一次加载请等资源检查与音源准备完成。
 2. 打开 **控制台**，保留原站位和预设镜头，点击播放。先听一段，确认动作、声音和切镜正常。
@@ -134,6 +189,10 @@ GakuLoader/
 
 ## 外部舞台（基础支持）
 
+从 2.0.1 起，GakuStage 不再随包提供外置舞台资源。请自行准备有权使用的演出包。进入摄影模式后，Stage 会先确认原背景可恢复，再卸载摄影背景并载入外置舞台。卸载舞台后，在同一摄影会话内恢复原背景。
+
+**旧包资源署名**　如果下载的包中包含《Meni Shuki♡Rush-sshu!》外置舞台资源，该资源仅供参考和学习使用。原作《赛马娘 Pretty Derby》由 Cygames 制作，动作与舞台按[原发布视频](https://www.youtube.com/watch?v=QDpnLL-ryEM)署名为 Cygames、anonRipper。相关权利归原权利人所有，请遵守原作者及权利人的使用条件。本说明不授予再分发许可。
+
 2.0 的重点是游戏内置 Live。外部舞台目前提供基础入口，适合加载场景、自由取景和试播已有演出包。不同演出包能使用的轨道和效果取决于包内资源与当前版本的支持情况。
 
 在 **舞台库 → 外部舞台** 导入演出包的 `stage.json`，按拍摄需要选择：
@@ -145,17 +204,23 @@ GakuLoader/
 
 ## 已知问题
 
+- 考试舞台用于摄影排演，不进入养成考试或结算流程。部分场地的轮次对应关系仍待核实。
+
 - 大量外部人物同台时，部分人物可能偏暗。遇到这种情况可先减少外部人物数量。
 - 连续切换多首 Live 的稳定性仍待充分验证。长时间录制前建议先试录一小段。
 
 ## 后续计划
 
-2.0.x 以兼容性和稳定性修正为主。2.1.0 计划继续完善播放与拍摄体验。外部舞台也会持续迭代，逐步改善场景加载、演出包兼容性和轨道控制。
+后续将继续验证连续切场、摄影背景恢复和考试舞台的演出效果。外部舞台也会持续迭代，逐步改善场景加载、演出包兼容性和轨道控制。
 
 旧版源码保留在 [1.0 分支](https://github.com/54yq/GakuStage/tree/1.0)。
 
 ## 致谢与许可
 
+GakuStage 的项目代码采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0-only），另有许可声明的部分除外。游戏本体及游戏资源不在本授权范围内。
+
 感谢 [@crested-ezios](https://github.com/crested-ezios) 的 GakuLoader、GakuMotion、GakuAutoTools 和早期的 GakuBurstBridge，以及 GakuActors 的支持。项目使用 UnityPy、Vite 和 React。
 
 第三方许可见 [GakuMotion](include/GakuMotion-LICENSE.txt)、[ScreenshotManager](include/ScreenshotManager/LICENSE)、[VideoExporter](include/VideoExporter/LICENSE) 和 [vgmstream](data/audio-decoder/vgmstream-COPYING.txt)。
+
+组件来源、改编范围与许可全文位置见[第三方声明](THIRD_PARTY_NOTICES.md)。

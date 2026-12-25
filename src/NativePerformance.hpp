@@ -54,7 +54,7 @@ class NativePerformance {
     friend struct SuitcaseTest;
     friend struct CameraFineTest;
     friend struct PhotographyLayoutTest;
-    friend struct SwingPolicyLinkTest;
+    friend struct HiddenActorShadowTest;
     GakuLogService actorReturnLog{};
     using Vec = std::array<float, 3>;
     using Quat = std::array<float, 4>;
@@ -77,8 +77,48 @@ class NativePerformance {
     struct RailLegRotation { void* bone{}; Quat original{}, applied{}; };
     std::array<RailLegRotation, 6> railLegRotations{};
     void *railGetLocalRotation{}, *railSetLocalRotation{}, *railSetWorldRotation{};
-    struct HiddenActorRenderer { int actor; void* handle; void* getter; void* setter; bool original; };
+    struct HiddenActorRenderer {
+        int actor;
+        void *handle, *setter;
+        bool original;
+        void *getShadow, *setShadow;
+        int originalShadow{-1};
+        bool disabledByStage{};
+
+        void DisableRenderer(UnityIl2CppBridge& il, void* renderer) {
+            // The custom actor pass can draw enabled renderers independently of
+            // the ordinary shadow caster. Keep the hierarchy and Animator alive.
+            if (!original && il.mRendererSetEnabled && il.ReadBool(il.mRendererGetEnabled, renderer)) {
+                bool off = false;
+                void* args[]{&off};
+                if (il.InvokeSetter(il.mRendererSetEnabled, renderer, args)) disabledByStage = true;
+            }
+        }
+
+        void SuppressShadow(UnityIl2CppBridge& il, void* renderer) {
+            if (!getShadow || !setShadow) return;
+            const int mode = il.ReadValue<int>(getShadow, renderer, -1);
+            if (mode < 0 || mode > 3) return;
+            if (originalShadow < 0) originalShadow = mode;
+            if (mode != 0) {
+                int off = 0;
+                void* args[]{&off};
+                il.InvokeSetter(setShadow, renderer, args);
+            }
+        }
+        void RestoreShadow(UnityIl2CppBridge& il, void* renderer) const {
+            if (originalShadow <= 0 || il.ReadValue<int>(getShadow, renderer, -1) != 0) return;
+            int mode = originalShadow;
+            void* args[]{&mode};
+            il.InvokeSetter(setShadow, renderer, args);
+        }
+    };
     std::vector<HiddenActorRenderer> hiddenActorRenderers;
+    struct HiddenShadowGroup { int actor; void *handle, *setter; };
+    std::vector<HiddenShadowGroup> hiddenShadowGroups;
+    size_t hiddenCasterLeaks{};
+    using SleepingActor = StagePhotographyPlayback::HiddenClock;
+    std::vector<SleepingActor> sleepingActors;
     std::vector<void*> actorOcclusionOverrides;
     std::array<int, nativeActorSlots> actorOcclusionCast{};
     ULONGLONG nextActorOcclusionScan{};
@@ -1166,6 +1206,8 @@ class NativePerformance {
     uint64_t actorSession{};
     int discoveredScene{};
     void* photoLetterboxTexture{};
+    int photoProbeOwner{}, photoProbeWidth{}, photoProbeHeight{};
+    bool photoProbeBars{};
     void* photoOverlayRoot{};
     ULONGLONG nextPhotoOverlayProbe{};
     const char* letterboxParent = "unbound";
@@ -2223,7 +2265,7 @@ class NativePerformance {
     };
     std::array<EngineMark,nativeActorSlots> engineMarks{};
 
-    void BindEngineLive(UnityIl2CppBridge& il, void* directorClass, int scene, const GakuHostApi* host = nullptr) {
+    void BindEngineLive(UnityIl2CppBridge& il, void* directorClass, int scene) {
         engineTransport.Resolve(il, directorClass);
         engineTransport.ResolveRate(il, directorClass);
         engineCamera = engineTransport;
@@ -2252,7 +2294,7 @@ class NativePerformance {
         }
         liveWind.Bind(il,[&](void* cls,auto visit){Visit(il,cls,scene,visit,true);});
         liveWind.BindNativeSetter(il);
-        liveWind.BindClock(il, host);
+        liveWind.BindClock(il);
         engineWindSources=static_cast<unsigned>(liveWind.sources.size());
     }
 
@@ -2679,7 +2721,7 @@ class NativePerformance {
         auto* director = actorDirector ? il.gcTarget(actorDirector) : nullptr;
         if (liveWind.enabled) {
             liveWind.ConnectImported(il,actors,bound);
-            liveWind.Apply(il,actors,bound);
+            liveWind.Apply(il,actors,bound,sample.seconds);
             liveWind.SubmitNative(il);
         } else if (liveWind.linked || liveWind.borrowedMask) liveWind.Clear(il);
         liveWind.BindShotActors(il,actors,bound,seek && sample.seconds!=engineTransport.lastRequest);
@@ -3236,9 +3278,21 @@ class NativePerformance {
         return photoOverlayRoot ? il.gcTarget(photoOverlayRoot) : nullptr;
     }
 
-    void* PhotographyUiRoot(UnityIl2CppBridge& il, int ownerScene) {
+    // FindObjectsOfType traverses the entire game even when no surface matches.
+    // A native Live has a bound graph (including inactive volumes). Keep sampling
+    // it every frame, but retry global discovery on pause or a binding change.
+    static bool DiscoveryDue(ULONGLONG now, ULONGLONG next, bool continuous) {
+        return !next || (!continuous && now >= next);
+    }
+
+    void* PhotographyUiRoot(UnityIl2CppBridge& il, int ownerScene, int width, int height, bool continuous) {
         auto* texture = stageOutput.PresentationTexture(il);
-        if (photoLetterboxTexture != texture) {
+        if (photoLetterboxTexture != texture || photoProbeOwner != ownerScene ||
+            photoProbeWidth != width || photoProbeHeight != height || photoProbeBars != textureLetterbox) {
+            photoProbeOwner = ownerScene;
+            photoProbeWidth = width;
+            photoProbeHeight = height;
+            photoProbeBars = textureLetterbox;
             Release(il, photoUiRoot);
             photoLetterboxTexture = texture;
             nextPhotoUiProbe = 0;
@@ -3246,7 +3300,8 @@ class NativePerformance {
         auto* cached = photoUiRoot ? il.gcTarget(photoUiRoot) : nullptr;
         if (ActorObjectAlive(il, cached)) return cached;
         const auto now = GetTickCount64();
-        if (now < nextPhotoUiProbe) return nullptr;
+        if (photoUiRoot) nextPhotoUiProbe = 0; // A previously bound Unity object was destroyed.
+        if (!DiscoveryDue(now, nextPhotoUiProbe, continuous)) return nullptr;
         nextPhotoUiProbe = now + 500;
         Release(il, photoUiRoot);
         letterboxParent = "unbound";
@@ -4602,21 +4657,86 @@ public:
         if (virtualActorEffectEnabled) virtualActorEffect.BindShader(il, dependencies);
     }
 
+    // DownscalePass draws each actor's AO from capsules, independently of mesh visibility.
+    bool HiddenActorAO(UnityIl2CppBridge& il, void* controller) const {
+        if (!controller || !ActorsActive() || hiddenActorRenderers.empty()) return false;
+        for (const auto& actor : actors) {
+            if (!actor.controller || il.gcTarget(actor.controller) != controller) continue;
+            if (std::find(bound.begin(), bound.end(), actor.id) != bound.end()) return false;
+            return std::any_of(hiddenActorRenderers.begin(), hiddenActorRenderers.end(),
+                [&](const auto& entry){ return entry.actor == actor.id && il.gcTarget(entry.handle); });
+        }
+        return false;
+    }
+
+    size_t HiddenActorShadowGroups() const { return hiddenShadowGroups.size(); }
+    size_t HiddenCasterLeaks() const { return hiddenCasterLeaks; }
+    size_t SleepingActorCount() const { return sleepingActors.size(); }
     size_t HiddenActorRendererCount() const { return hiddenActorRenderers.size(); }
 
-    void TickActorVisibility(UnityIl2CppBridge& il, bool enabled) {
+    // A requested actor may still be asleep while bound describes the previous cast.
+    // Release its mask before placement and SetCast, without retiring the old cast.
+    bool PrepareActorVisibility(UnityIl2CppBridge& il, const std::array<int,nativeActorSlots>& selected) {
+        if (sleepingActors.empty() && hiddenActorRenderers.empty() && hiddenShadowGroups.empty()) return true;
+        const auto requested = [&](const auto& entry) {
+            return std::find(selected.begin(), selected.end(), entry.id) != selected.end();
+        };
+        if (selected == bound && bindingValid &&
+            std::none_of(sleepingActors.begin(), sleepingActors.end(), requested)) return true;
+        const auto previous = sleepingActors.size();
+        TickActorVisibility(il, true, &selected, true);
+        const bool ready = std::none_of(sleepingActors.begin(), sleepingActors.end(), requested);
+        if (actorReturnLog.write && previous != sleepingActors.size()) {
+            const auto msg = "[GakuStage] pre-bind wake count=" + std::to_string(previous-sleepingActors.size()) +
+                " ready=" + std::to_string(ready);
+            actorReturnLog.write(actorReturnLog.context,GAKU_LOG_INFO,msg.c_str());
+        }
+        return ready;
+    }
+
+    void TickActorVisibility(UnityIl2CppBridge& il, bool enabled,
+                             const std::array<int,nativeActorSlots>* requested = nullptr,
+                             bool restoreOnly = false) {
         const bool hideUnbound = enabled && ActorsActive();
         const auto cast = bindingValid ? bound : std::array<int, nativeActorSlots>{};
         const auto isBound = [&](int actor) {
-            return std::find(cast.begin(), cast.end(), actor) != cast.end();
+            return std::find(cast.begin(), cast.end(), actor) != cast.end() ||
+                (requested && std::find(requested->begin(), requested->end(), actor) != requested->end());
         };
+        // Release the previous cast's temporary caster repairs before snapshotting
+        // an outgoing actor. Otherwise an authored Off would be saved as On.
+        if (hideUnbound && cast != auditCast) casterAudit.Restore(il);
         const auto restore = [&](bool keepUnbound) {
+            if (!keepUnbound) hiddenCasterLeaks = 0;
+            std::erase_if(sleepingActors, [&](SleepingActor& s) {
+                if (keepUnbound && !isBound(s.id) && std::any_of(actors.begin(), actors.end(),
+                    [&](const Actor& a) { return a.id==s.id && a.player && il.gcTarget(a.player)==il.gcTarget(s.player); }))
+                    return false;
+                return s.Release(il);
+            });
+            std::erase_if(hiddenShadowGroups, [&](const HiddenShadowGroup& entry) {
+                auto* group = il.gcTarget(entry.handle);
+                if (group && keepUnbound && !isBound(entry.actor) &&
+                    std::any_of(actors.begin(), actors.end(), [&](const Actor& a){return a.id == entry.actor;}))
+                    return false;
+                bool on = true;
+                void* args[]{&on};
+                if (group) il.InvokeSetter(entry.setter, group, args);
+                il.gcFree(entry.handle);
+                return true;
+            });
             std::erase_if(hiddenActorRenderers, [&](const HiddenActorRenderer& entry) {
                 auto* renderer = il.gcTarget(entry.handle);
                 if (renderer && keepUnbound && !isBound(entry.actor) &&
                     std::any_of(actors.begin(), actors.end(), [&](const Actor& actor) { return actor.id == entry.actor; }))
                     return false;
                 if (renderer) {
+                    entry.RestoreShadow(il, renderer);
+                    if (entry.disabledByStage) {
+                        bool on = true;
+                        void* enable[]{&on};
+                        il.InvokeSetter(il.mRendererSetEnabled, renderer, enable);
+                    }
                     bool original = entry.original;
                     void* args[]{&original};
                     il.InvokeSetter(entry.setter, renderer, args);
@@ -4626,6 +4746,10 @@ public:
             });
         };
         restore(hideUnbound);
+        if (restoreOnly) {
+            nextActorVisibilityScan = 0;
+            return;
+        }
         if (!hideUnbound) {
             nextActorVisibilityScan = 0;
             return;
@@ -4682,16 +4806,58 @@ public:
             restore(false);
             return;
         }
-        for (const auto& entry : hiddenActorRenderers) {
+        auto* getShadow = il.classGetMethod(il.cRenderer, "get_shadowCastingMode", 0);
+        auto* setShadow = il.classGetMethod(il.cRenderer, "set_shadowCastingMode", 1);
+        hiddenCasterLeaks = 0;
+        auto* groupClass = il.FindClass("VL", "VLActorShadowGroup");
+        auto* behaviour = groupClass ? il.FindClass("UnityEngine", "Behaviour") : nullptr;
+        auto* groupType = groupClass ? il.typeGetObject(il.classGetType(groupClass)) : nullptr;
+        auto* groupGet = behaviour ? il.classGetMethod(behaviour, "get_enabled", 0) : nullptr;
+        auto* groupSet = behaviour ? il.classGetMethod(behaviour, "set_enabled", 1) : nullptr;
+        bool off = false;
+        void* disable[]{&off};
+        for (auto& entry : hiddenShadowGroups) {
+            auto* group = il.gcTarget(entry.handle);
+            if (group && groupGet && il.ReadBool(groupGet, group))
+                il.InvokeSetter(entry.setter, group, disable);
+        }
+        const auto suppress = [&](HiddenActorRenderer& entry, void* renderer) {
+            entry.SuppressShadow(il, renderer);
+            entry.DisableRenderer(il, renderer);
+            if (il.ReadBool(il.mRendererGetEnabled, renderer) ||
+                (getShadow && il.ReadValue<int>(getShadow, renderer, -1) > 0)) ++hiddenCasterLeaks;
+        };
+        for (auto& entry : hiddenActorRenderers) {
             if (auto* renderer = il.gcTarget(entry.handle)) {
+                suppress(entry, renderer);
                 bool hidden = !entry.original;
                 void* args[]{&hidden};
                 il.InvokeSetter(entry.setter, renderer, args);
             }
         }
-        // Prefer the renderer mask so the actor hierarchy and animation remain active.
         for (const auto& actor : actors) {
             if (isBound(actor.id)) continue;
+            if (groupType && groupGet && groupSet && actor.root) {
+                bool inactive = true;
+                void* args[]{groupType, &inactive};
+                auto* root = il.gcTarget(actor.root);
+                auto* groups = root ? il.Invoke(find, root, args) : nullptr;
+                if (auto* pin = groups ? il.gcNew(groups, true) : nullptr) {
+                    auto** list = reinterpret_cast<void**>(static_cast<char*>(groups)+32);
+                    for (uintptr_t i=0; i<il.arrayLength(groups); ++i) {
+                        auto* group = list[i];
+                        if (!group || !il.ReadBool(groupGet, group) ||
+                            std::any_of(hiddenShadowGroups.begin(), hiddenShadowGroups.end(),
+                                [&](const auto& e){return il.gcTarget(e.handle)==group;})) continue;
+                        if (auto* handle = il.gcNew(group,false)) {
+                            if (il.InvokeSetter(groupSet,group,disable))
+                                hiddenShadowGroups.push_back({actor.id,handle,groupSet});
+                            else il.gcFree(handle);
+                        }
+                    }
+                    il.gcFree(pin);
+                }
+            }
             auto* array = findRenderers(actor, true);
             auto* pin = array ? il.gcNew(array, true) : nullptr;
             if (!pin) continue;
@@ -4704,11 +4870,23 @@ public:
                 bool hidden = hasForce;
                 void* args[]{&hidden};
                 if (il.InvokeSetter(setter, renderer, args) &&
-                    il.ReadValue<bool>(getter, renderer, !hidden) == hidden)
-                    hiddenActorRenderers.push_back({actor.id, handle, getter, setter, !hidden});
-                else il.gcFree(handle);
+                    il.ReadValue<bool>(getter, renderer, !hidden) == hidden) {
+                    auto& entry = hiddenActorRenderers.emplace_back(HiddenActorRenderer{
+                        actor.id, handle, setter, !hidden, getShadow, setShadow});
+                    suppress(entry, renderer);
+                } else il.gcFree(handle);
             }
             il.gcFree(pin);
+            if (!actor.player || std::any_of(sleepingActors.begin(), sleepingActors.end(),
+                [&](const auto& s){return s.id==actor.id;}) ||
+                !std::any_of(hiddenActorRenderers.begin(),hiddenActorRenderers.end(),
+                    [&](const auto& r){return r.actor==actor.id;})) continue;
+            auto* player = il.gcTarget(actor.player);
+            if (!player || std::any_of(actors.begin(),actors.end(),[&](const Actor& other){
+                return other.id!=actor.id && other.player && il.gcTarget(other.player)==player;
+            })) continue;
+            SleepingActor clock;
+            if (clock.Capture(il,actor.id,player)) sleepingActors.push_back(clock);
         }
     }
 
@@ -5374,9 +5552,9 @@ public:
         return true;
     }
 
-    bool DiscoverFocusVolumes(UnityIl2CppBridge& il) {
+    bool DiscoverFocusVolumes(UnityIl2CppBridge& il, bool continuous = false) {
         const auto now = GetTickCount64();
-        if (!focusVolumeClass || now < nextFocusVolumeProbe) return false;
+        if (!focusVolumeClass || !DiscoveryDue(now, nextFocusVolumeProbe, continuous)) return false;
         nextFocusVolumeProbe = now + 500;
         Visit(il, focusVolumeClass, focusVolumeScene, [&](void* component, void*) {
             focusVolume.Add(il, component);
@@ -5623,7 +5801,7 @@ public:
 
     void Bind(UnityIl2CppBridge& il, int scene, const GakuMotion::jsonlite::Value& profile,
               const std::filesystem::path& gameRoot, const std::vector<void*>& dependencies,
-              const char** hifError, NativeLiveBinder* binder = nullptr, const GakuHostApi* host = nullptr) {
+              const char** hifError, NativeLiveBinder* binder = nullptr) {
         Reset(il);
         liveBinder = binder;
         engineLive = binder != nullptr;
@@ -5769,10 +5947,10 @@ public:
         }
         // all-004 Monitor/Chare_Monitor clip 154 has physical focal keys only.
         monitorUsesPhysicalLens = profile.StringPath("stage", "") == "env_3d_live_all004-00-noon";
-        if (engineLive) BindEngineLive(il, director, scene, host);
+        if (engineLive) BindEngineLive(il, director, scene);
         else {
             liveWind.Bind(il,[&](void* cls,auto visit){Visit(il,cls,scene,visit,true);});
-            liveWind.BindClock(il, host);
+            liveWind.BindClock(il);
         }
         if (profile.BoolPath("offscreenMonitor", false)) {
             monitorGetTexture = il.classGetMethod(camera, "get_targetTexture", 0);
@@ -5819,6 +5997,8 @@ public:
         }
         Visit(il, director, scene, [&](void* component, void* go) {
             const auto name = Name(il, go);
+            if(engineLive && engineWindSources)
+                liveWind.BindWindows(il,component,timeline,getAsset,getTrackCount,getTrack);
             if (name == L"Actor" && !actorDirector) actorDirector = il.gcNew(component, false);
             if (name == L"Camera" && !cameraDirector) cameraDirector = il.gcNew(component, false);
         });
@@ -6229,6 +6409,7 @@ public:
 
     void RefreshActors(UnityIl2CppBridge& il, const StagePhotographyInput& input) {
         if (!input.photography || !input.ownerScene) {
+            TickActorVisibility(il, false);
             CancelPhotographyPreparation(il);
             ConfigureActors(il, {});
             for (auto& lease : placementLeases) ReleasePlacement(il, lease);
@@ -6420,14 +6601,15 @@ public:
                         const std::array<int, nativeActorSlots>& selected, const Vec& alignment) {
         if (!VenueMarksReady()) return;
         RefreshActors(il, input);
-        if (!input.photography) return;
+        if (!input.photography || !PrepareActorVisibility(il, selected)) return;
         std::array<PerformerPlacement, nativeActorSlots> marks{};
         ApplyPlacement(il, selected, 0., marks, alignment, false, false);
     }
 
-    void CloseSwing(){liveWind.physics.Close();}
     void ConfigureSwing(const StagePhysics& config){liveWind.settings=config;}
-    bool SwingReady()const{return liveWind.physics.active && liveWind.physics.stats.available && liveWind.physics.responding;}
+    // Only ControlEngineCast publishes SyncJobs. Photography steps its own graph.
+    bool NeedsSwingFallback() const { return engineLive && ActorSlotReady(0) && !SwingReady(); }
+    bool SwingReady()const{return liveWind.physics.stats.available && liveWind.physics.responding;}
     std::string SwingStatus()const{return liveWind.physics.Status();}
     bool ActorWindReady(size_t slot) const {
         return slot<liveWind.actorWind.follow.size() && ActorSlotReady(slot) && !liveWind.sources.empty() && (!engineLive || liveWind.nativeSetter);
@@ -6451,6 +6633,17 @@ public:
         liveWind.enabled=enabled && !liveWind.sources.empty();
         return liveWind.enabled;
     }
+    void ReleaseActorWriters(UnityIl2CppBridge& il, bool restoreLegs = false) {
+        if (restoreLegs) RestoreRailLegs(il);
+        CancelPhotographyPreparation(il);
+        lastActorSample.reset();
+        drivingPlayers=false;
+        liveWind.Clear(il);
+        swingProbe.Stop(il, "stage_pose_inactive");
+        ConfigureActors(il, {});
+        for (auto& lease : placementLeases) ReleasePlacement(il, lease);
+    }
+
     bool TickActors(UnityIl2CppBridge& il, const StagePhotographyInput& input,
                     const std::array<int, nativeActorSlots>& selected, double seconds, bool motionOwnsPose, bool discontinuity,
                     bool paused, const ActorSlotSwitches& freezeHead, const ActorSlotSwitches& stagePupils,
@@ -6463,22 +6656,20 @@ public:
             return id != 0 && std::count(selected.begin(), selected.end(), id) > 1;
         });
         if (!input.photography || motionOwnsPose || duplicate) {
-            CancelPhotographyPreparation(il);
-            lastActorSample.reset();
-            drivingPlayers=false;
-            liveWind.Clear(il);
-            swingProbe.Stop(il, "stage_pose_inactive");
-            ConfigureActors(il, {});
-            for (auto& lease : placementLeases) ReleasePlacement(il, lease);
+            ReleaseActorWriters(il);
             return std::all_of(selected.begin(), selected.end(), [](int id) { return id == 0; });
         }
+        // Retry a failed clock restore without discarding the user's pending selection.
+        if (!PrepareActorVisibility(il, selected)) return true;
         if (engineLive) {
             // Submit volume inputs to the bound cast. Never run the manual
             // graph, clock, placement or bone simulation paths below.
             drivingPlayers = false;
-            if (ConfigureActors(il, selected) &&
-                ControlEngineCast(il, {seconds, settings, alignment, stagePupils, freezeHead}, paused, discontinuity))
+            const bool configured = ConfigureActors(il, selected);
+            if (configured && ControlEngineCast(il, {seconds, settings, alignment, stagePupils, freezeHead}, paused, discontinuity))
                 return true;
+            if (actorReturnLog.write) actorReturnLog.write(actorReturnLog.context,GAKU_LOG_WARNING,
+                configured ? "[GakuStage] ControlEngineCast failed" : "[GakuStage] ConfigureActors failed");
             ConfigureActors(il, {});
             return false;
         }
@@ -7027,7 +7218,8 @@ public:
             const bool requested = showLetterbox && barHeight > 0.f;
             const bool rendersToTexture = !stageOutput.RendersDirectly(il);
             textureLetterbox = requested && rendersToTexture;
-            auto* presentation = rendersToTexture ? PhotographyUiRoot(il, ownerScene) : nullptr;
+            const bool continuous = engineLive && playing && !seeking;
+            auto* presentation = rendersToTexture ? PhotographyUiRoot(il, ownerScene, width, height, continuous) : nullptr;
             presentationFit.Update(il, presentation, textureLetterbox, liveLensAspect);
             ApplyFilmGate(il, camera, barHeight);
             UpdatePresetProjection(il, camera, useLiveZoom, sampledFocalLength, rendersToTexture, presentation, aspect);
@@ -7035,7 +7227,7 @@ public:
             auto* controls = needsOverlay ? PhotographyControlsGroup(il, ownerScene) : nullptr;
             letterbox.Update(il, controls, needsOverlay, barHeight);
             usePresetDepth = useLiveDepth;
-            DiscoverFocusVolumes(il);
+            DiscoverFocusVolumes(il, continuous);
             lightingProbe.SetBokehBudget(useLiveDepth && budgetBokeh && firstSongBokeh &&
                 cameraShot >= 0 && shots[cameraShot].start >= 50. && shots[cameraShot].start < 55.);
             UpdateDepth(il, il.ReadValue<int>(faceProbeFrame, nullptr, -1), false);

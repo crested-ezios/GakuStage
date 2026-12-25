@@ -45,6 +45,7 @@ public:
         if (!(start >= 0 && trim >= 0 && duration > 0 && duration <= 3600 && gain >= 0 && gain <= 1))
             return false;
 
+        const auto openedAt = GetTickCount64();
         const auto name = resource + ".bundle";
         LiveBundleMountRunner loader;
         auto* bundle = loader.FindLoadedBundle(il, name);
@@ -68,7 +69,7 @@ public:
             loader.OpenMaskedBundle(il, path, resource, &result);
             return result;
         };
-        if (!bundle) bundle = load(InstalledStagePath(assets / name, legacyAssets / name));
+        if (!bundle && !version.starts_with("ending-")) bundle = load(InstalledStagePath(assets / name, legacyAssets / name));
         if (!bundle) {
             if (const auto* locations = recipe.Find("locations"); locations && locations->IsArray()) {
                 for (const auto& item : locations->arrayItems) {
@@ -91,7 +92,8 @@ public:
         const bool success = bundle && output.OpenNative(il, bundle, owned, resource, start, trim, duration, gain);
         if (log && log->write) {
             const auto message = std::string(success ? "[GakuStage] Unity AudioClip ready: "
-                                                    : "[GakuStage] Unity AudioClip unavailable: ") + resource;
+                                                    : "[GakuStage] Unity AudioClip unavailable: ") + resource +
+                " openMs=" + std::to_string(GetTickCount64() - openedAt);
             log->write(log->context, success ? GAKU_LOG_INFO : GAKU_LOG_WARNING, message.c_str());
         }
         return success;

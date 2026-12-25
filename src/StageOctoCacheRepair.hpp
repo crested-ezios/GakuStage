@@ -21,7 +21,8 @@ class StageOctoCacheRepair {
         size_t checked = 0, total = 0, repaired = 0;
         std::string error;
         std::string activity, current, packageVersion, timelineVersion, scope;
-        uintmax_t currentSize = 0;
+        uintmax_t currentSize = 0, missingBytes = 0;
+        std::string confirmation;
         std::shared_ptr<std::atomic_uint> received;
         std::vector<std::string> missing, failed;
     };
@@ -101,6 +102,10 @@ class StageOctoCacheRepair {
         const auto exe = root / L"python.exe";
         std::wstring cmd = L"\"" + exe.wstring() + L"\" -I -B -X utf8 stage_prepare_worker.py --verify-native " +
             std::wstring(item.name.begin(),item.name.end()) + L" " + std::wstring(relative.begin(),relative.end());
+        return RunWorker(root, exe, cmd);
+    }
+
+    static bool RunWorker(const std::filesystem::path& root, const std::filesystem::path& exe, std::wstring cmd) {
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION child{};
@@ -114,6 +119,8 @@ class StageOctoCacheRepair {
         return code == 0;
     }
     Report report;
+    uint64_t checkSerial = 0;
+    std::map<std::string, std::pair<uintmax_t,std::string>> checkedFiles;
     std::string activeRequest;
     bool activeMountRepair = false;
     LiveBundleMountRunner::CacheProgress lookupProgress;
@@ -227,6 +234,55 @@ class StageOctoCacheRepair {
         Ensure(assets, plugins, repair, entries, {});
     }
 
+    // A selector is either a scene bundle or the resolved performance timeline.
+    static void Corrections(const std::filesystem::path& assets, const std::string& request,
+                            const std::string& timeline, std::map<std::string, Entry>& inputs,
+                            std::map<std::string, Entry>& outputs) {
+        const auto root = assets.parent_path() / L"Prepare";
+        if (!std::filesystem::exists(root / L"corrections.tsv") &&
+            !std::filesystem::exists(root / L"corrections.zip")) return; // Legacy installation.
+        std::ifstream stream(root / L"corrections.tsv");
+        if (!stream || !std::filesystem::is_regular_file(root / L"corrections.zip"))
+            throw std::runtime_error("本地修正索引与差分包不配套。");
+        for (std::string line; std::getline(stream,line);) {
+            std::istringstream fields(line);
+            std::string selector, extra;
+            Entry result{}, source{};
+            if (!(fields >> selector >> result.name >> result.size >> result.sha256 >>
+                  source.name >> source.relative >> source.size >> source.sha256 >> source.masked) ||
+                fields >> extra || !selector.ends_with(".bundle") || !result.name.ends_with(".bundle") ||
+                result.name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-.") != std::string::npos ||
+                !result.size || !Hex(result.sha256,64))
+                throw std::runtime_error("本地修正索引无效。");
+            const auto scene = selector.substr(0,selector.size()-7);
+            if (!request.empty() && selector != timeline && request != scene && !request.starts_with(scene+"-"))
+                continue;
+            if (outputs.try_emplace(result.name,result).second && std::filesystem::exists(assets/result.name) &&
+                !LiveBundleMountRunner::VerifyOctoFile(assets/result.name,result.size,result.sha256,false))
+                throw std::runtime_error("已有同名文件与修正版本不同，已保留原件：" + result.name);
+            if (!std::filesystem::exists(assets/result.name)) AddEntry(inputs,source);
+        }
+        if (stream.bad()) throw std::runtime_error("读取本地修正索引失败。");
+    }
+
+    static void Generate(const std::filesystem::path& assets, const std::map<std::string, Entry>& outputs) {
+        const auto root = assets.parent_path() / L"Prepare";
+        const auto exe = root / L"python.exe";
+        std::wstring cmd = L"\"" + exe.wstring() + L"\" -I -B -X utf8 stage_corrections.py";
+        bool needed = false;
+        for (const auto& [name,item] : outputs) {
+            if (std::filesystem::exists(assets/name)) continue;
+            needed = true;
+            cmd += L" " + std::wstring(name.begin(),name.end());
+        }
+        if (!needed) return;
+        if (!RunWorker(root,exe,cmd))
+            throw std::runtime_error("本地修正生成失败，请检查原生资源缓存及差分包。");
+        for (const auto& [name,item] : outputs)
+            if (!LiveBundleMountRunner::VerifyOctoFile(assets/name,item.size,item.sha256,false))
+                throw std::runtime_error("本地修正校验失败：" + name);
+    }
+
     void Run(const std::filesystem::path& assets, const std::filesystem::path& plugins, bool repair) {
         std::map<std::string, Entry> entries;
         std::vector<std::filesystem::path> files;
@@ -284,9 +340,11 @@ class StageOctoCacheRepair {
         if (entries.empty()) throw std::runtime_error("没有可检查的内置舞台原生资源清单。");
 
         const auto prepare=plugins/L"GakuStage/Prepare";
+        std::map<std::string, Entry> outputs;
+        Corrections(assets, {}, {}, entries, outputs);
         if (packed) {
             for (const auto& dep : dependencies) {
-                if (indexed.contains(dep)) continue;
+                if (indexed.contains(dep) || outputs.contains(dep)) continue;
                 std::ifstream local(assets/dep,std::ios::binary);
                 char header[7]{};
                 if (!local.read(header,7) || std::memcmp(header,"UnityFS",7))
@@ -324,6 +382,7 @@ class StageOctoCacheRepair {
             if (timelineSources.empty() || requests.bad()) throw std::runtime_error("缺少时间轴资源索引。");
         }
         Ensure(assets, plugins, repair, entries, {}, true, timelineSources);
+        if (repair && !stopping && report.failed.empty()) Generate(assets,outputs);
     }
 
     void Ensure(const std::filesystem::path& assets, const std::filesystem::path& plugins, bool repair,
@@ -365,7 +424,26 @@ class StageOctoCacheRepair {
             if (!present) missing.push_back(item);
             std::lock_guard lock(mutex);
             ++report.checked;
-            if (!present) report.missing.push_back(item.name);
+            if (!present) {
+                report.missing.push_back(item.name);
+                report.missingBytes += item.size;
+            }
+        }
+        if (wholeLibrary && !stopping) {
+            // Approve the exact set of cache entries, never a larger rescan.
+            if (!repair) {
+                checkedFiles.clear();
+                for (const auto& item : missing)
+                    checkedFiles.emplace(item.relative, std::make_pair(item.size,item.sha256));
+                std::lock_guard lock(mutex);
+                if (!missing.empty()) report.confirmation = std::to_string(++checkSerial);
+            } else {
+                for (const auto& item : missing) {
+                    auto it = checkedFiles.find(item.relative);
+                    if (it == checkedFiles.end() || it->second.first != item.size || it->second.second != item.sha256)
+                        throw std::runtime_error("待下载资源已变化，请重新检查并确认。");
+                }
+            }
         }
         if (!repair || missing.empty() || stopping) return;
 
@@ -444,6 +522,22 @@ class StageOctoCacheRepair {
         if (!input) throw std::runtime_error("缺少舞台时间轴索引，请重新安装资源包。");
         std::string key, target, object;
         Entry item;
+        if (std::filesystem::exists(root / L"corrections.tsv") || std::filesystem::exists(root / L"corrections.zip")) {
+            std::ifstream lookup(root / L"requests.tsv");
+            std::string timeline;
+            for (std::string line; std::getline(lookup,line);) {
+                std::istringstream row(line);
+                if (row >> key && key == request) { row >> timeline; break; }
+            }
+            std::map<std::string, Entry> sources, outputs;
+            Corrections(assets,request,timeline,sources,outputs);
+            if (!sources.empty()) {
+                Ensure(assets,plugins,true,sources,{});
+                if (stopping) return;
+                if (!report.failed.empty()) throw std::runtime_error("本地修正所需的游戏缓存未补齐。");
+                Generate(assets,outputs);
+            }
+        }
         while (input >> key >> target >> item.name >> item.relative >> item.size >> item.sha256 >> object) {
             if (key != request) continue;
             if (!target.ends_with(".bundle") ||
@@ -517,7 +611,9 @@ class StageOctoCacheRepair {
                 return code;
             };
             const auto utf8File = file.u8string();
-            const bool localTimeline = std::filesystem::is_regular_file(file);
+            // Ending imports may have left a development copy beside the live index.
+            const bool localTimeline = request.find("-ending-") == std::string::npos &&
+                std::filesystem::is_regular_file(file);
             {
                 std::lock_guard lock(mutex);
                 if (!localTimeline && prepared && prepared->path == std::string(utf8File.begin(),utf8File.end()) &&
@@ -632,9 +728,12 @@ public:
     }
 
     bool Start(const std::filesystem::path& assets, const std::filesystem::path& plugins, bool repair, std::string request = {},
-               const MissingEntries* selected = nullptr) {
+               const MissingEntries* selected = nullptr, std::string confirmation = {}) {
         std::lock_guard lock(mutex);
         if (selected && (selected->empty() || !request.empty())) return false;
+        if (repair && !selected && request.empty() &&
+            (report.working || confirmation.empty() || report.confirmation != confirmation ||
+             report.scope != "library" || !report.error.empty())) return false;
         if (report.working) return !selected && !activeMountRepair && repair && report.repairRequested && activeRequest == request;
         activeMountRepair = selected != nullptr;
         activeRequest = request;
@@ -694,6 +793,8 @@ public:
         std::lock_guard lock(mutex);
         return std::string("{\"working\":") + (report.working ? "true" : "false") +
             ",\"phase\":\"" + (report.repairing ? "repair" : "check") + "\"" +
+            ",\"missingBytes\":" + std::to_string(report.missingBytes) +
+            ",\"confirmation\":" + ExternalPackages::JsonString(report.confirmation) +
             ",\"checked\":" + std::to_string(report.checked) + ",\"total\":" + std::to_string(report.total) +
             ",\"repaired\":" + std::to_string(report.repaired) + ",\"error\":" + ExternalPackages::JsonString(report.error) +
             ",\"scope\":" + ExternalPackages::JsonString(report.scope) +

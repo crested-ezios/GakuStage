@@ -74,6 +74,63 @@ int main() {
     for(double sample:{0.,9.,10.025,151.,double(NAN)})
         assert(CatchUpLiveVisual(10.,sample,150.)==10.);
     puts("Native audio: both free camera stalls caught, jitter and stale samples ignored");
+    using GakuStage::LiveChildDrifted;
+    for (int hz : {30, 60, 120}) {
+        for (double end : {67.833333333, 12.5, 81.}) {
+            for (int n = -hz; n < 8 * hz; ++n) {
+                const double target = end + double(n) / hz;
+                assert(!LiveChildDrifted(target, target < end ? target : end, end));
+                assert(!LiveChildDrifted(target, target, 100.));
+            }
+        }
+    }
+    assert(!LiveChildDrifted(73.949669, 67.833333, 67.833333333));
+    assert(LiveChildDrifted(73.95, 67.833333, 89.466667)); // real stall
+    assert(LiveChildDrifted(73.95, 67.8, 67.833333));      // stopped early
+    assert(LiveChildDrifted(65., 67.833333, 67.833333));   // backward seek
+    assert(LiveChildDrifted(74., 67.833333, 0.));
+    assert(LiveChildDrifted(74., 67.833333, NAN));
+    assert(!LiveChildDrifted(74., -1., 67.833333));
+    assert(!LiveChildDrifted(74., 73.75, 89.));
+    assert(LiveChildDrifted(74., 73.749, 89.));
+    for (double end : {18.383333, 49.616667, 65.55, 82.716667, 145.75, 177.233333}) {
+        RateEngine graph;
+        GakuStage::EngineLiveTransport control;
+        assert(control.Resolve(graph, &graph));
+        control.ResolveRate(graph, &graph);
+        control.holdEnd = end;
+        assert(control.Control(graph, &graph, end, false, false));
+        for (int frame = 1; frame <= 360; ++frame)
+            assert(control.Control(graph, &graph, end + frame / 120., false, false));
+        assert(!control.corrections && !control.trims && graph.speed == 1.);
+        assert(!graph.calls["set_time"] && !graph.calls["Evaluate"]);
+        assert(control.Control(graph, &graph, end - 1., true, true));
+        assert(graph.now == end - 1. && graph.calls["Evaluate"] == 1);
+        assert(control.Control(graph, &graph, end - 1., false, false));
+        assert(control.Control(graph, &graph, end + .5, false, false));
+        assert(control.corrections == 1); // genuinely stuck before end
+        graph.now = end;
+        control.holdEnd = 0.; // non-Hold or unavailable duration
+        assert(control.Control(graph, &graph, end + .6, false, false));
+        assert(control.corrections == 2);
+    }
+    GakuStage::LiveMasterDrift drift;
+    // all008: master remained ahead after the mixer advanced the visual target.
+    assert(!drift.Observe(11.968,12.068001,12.290957,true));
+    assert(drift.Observe(12.068001,12.127504,12.350462,true));
+    for (int i=0;i<120;++i) {
+        const double t=13.+i*.05;
+        assert(!drift.Observe(t-.05,t,t+.017,true));
+        assert(!drift.Observe(t-.05,t,t-.05,true));
+    }
+    assert(!drift.Observe(1.,1.01,1.2,true));
+    assert(!drift.Observe(1.01,1.02,.9,true));
+    assert(drift.Observe(1.02,1.03,.91,true));
+    assert(!drift.Observe(1.03,1.04,1.2,true));
+    assert(!drift.Observe(1.04,1.05,1.2,false));
+    assert(!drift.Observe(1.05,1.06,1.2,true));
+    assert(!drift.Observe(1.06,1.07,NAN,true));
+    puts("Master clock: persistent lead/lag corrected; jitter, seek and low FPS ignored");
     using Preview=GakuStage::LivePrerender;
     using P=Preview::Phase;
     {

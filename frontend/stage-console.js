@@ -1,11 +1,13 @@
+import { transportClock } from './transport-clock.js'
 import { initPhoto } from './stage-photo.js'
 import { place } from './ending-songs.js'
-import { identity, endingActor, matchEndingSinger } from './ending-session.js'
+import { identity, endingActor, matchEndingSinger, sharesEndingPerformance } from './ending-session.js'
 import { initSubtitleStyle } from './subtitle-style.js'
 import { createTrackInspector } from "./track-inspector.js"
 import { I } from './icons.js'
+import { liveArt, toggleLiveArt } from './live-art.js'
 import stageArt from './stage-art.json'
-import { performerOptions, faceName, characterName } from './stage-characters.js'
+import { performerOptions, performerName, faceName, characterName } from './stage-characters.js'
 export { stageCharacters } from './stage-characters.js'
 function placementControl(input, preview){
  const wrap=document.createElement('div')
@@ -67,7 +69,7 @@ function formatTime(value, seconds) {
 }
 
 function plainLyric(text) {
-  return text.replace(/<\/?size(?:=[^>]*)?>/gi, '').trim()
+  return text.replace(/<br>/gi, ' ').replace(/<\/?size(?:=[^>]*)?>/gi, '').trim()
 }
 
 export function vocalCoverCharacter(version, singer) {
@@ -172,7 +174,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     position.parentElement.classList.toggle('showSeconds', showSeconds)
     const hint = showSeconds ? '点击显示分秒' : '点击显示总秒数'
     elapsed.title = '当前时间 · ' + hint
-    durationLabel.title = '演出时长 · ' + hint
+    durationLabel.title = (position.dataset.clock === 'music' ? '配乐时长 · ' : '演出时长 · ') + hint
   }
   for (const button of [elapsed, durationLabel]) {
     button.addEventListener('click', () => {
@@ -272,7 +274,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     manualEndingActor=actor
     autoFilledStage=actor===0?version:''
   }
-  function switchEndingSinger(version,auto=false){
+  function switchEndingSinger(version,auto=false,actor){
     const current=endingSong?.ending
     if(!current||changing||current.version!==snapshot.performanceVersion)return
     const choice=auto?(matchEndingSinger(endingSong,current.number,snapshot,manualEndingActor)??current):
@@ -281,6 +283,12 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     if(auto)syncEndingActor=true
     if(choice.version===current.version){
       setEndingAutomatic(auto)
+      return
+    }
+    if(sharesEndingPerformance(current,choice)){
+      setEndingAutomatic(auto)
+      if(actor!==undefined)void command('stage.performance.set',{target:'actor',slot:0,actor})
+      void command('stage.performance.set',{target:'vocalVersion',version:choice.version})
       return
     }
     void changeStage('stage.mountNative',{id:choice.scene,version:choice.version},undefined,auto)
@@ -444,7 +452,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
         const match=actor && syncEndingActor && endingSong.endingChoices.find(v=>
           v.number===endingSong.ending.number && v.actorName===identity(selected))
         if(match&&match.version!==snapshot.performanceVersion){
-          switchEndingSinger(match.version,matchingSinger)
+          switchEndingSinger(match.version,matchingSinger,actor)
           return
         }
       }
@@ -982,10 +990,12 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
   vocalRow.hidden = true
   const vocalField = document.createElement('label')
   vocalField.innerHTML = I('mic', 15)
+  let examTracks = null
   const vocalVersion = document.createElement('select')
   vocalVersion.id = 'performance-vocal-version'
   vocalVersion.setAttribute('aria-label','演出音源')
   vocalVersion.addEventListener('change', () => {
+    if(examTracks)return command('stage.performance.set',{target:'examMusic',version:vocalVersion.value})
     if(endingSong)return switchEndingSinger(vocalVersion.value,vocalVersion.value==="")
     void command('stage.performance.set',{target:'vocalVersion',version:vocalVersion.value})
   })
@@ -1070,7 +1080,9 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
   }
   position.addEventListener('change', () => {
     dragging = false
-    transport('seek', { seconds: position.valueAsNumber })
+    const seconds = position.valueAsNumber
+    if (transportClock(snapshot).music) transport('seekMusic', {seconds, examMusic:snapshot.examMusic})
+    else transport('seek', {seconds})
   })
   play.addEventListener('click', () => transport('play', { value: !snapshot?.playing }))
   stageSubtitles?.addEventListener('change', () => settings('subtitles', stageSubtitles.checked))
@@ -1126,9 +1138,9 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     if(!changing&&!endingSong){manualEndingActor=undefined;syncEndingActor=true}
     const native = mounted && next.sourceKind === 1
     const hifStage = native && (Boolean(next.hifActor?.ready) ||
-      next.activeStageId === 'env_3d_live_hifstage-00-00-noon')
+      next.activeStageId === 'env_3d_prod_hifstage-00-00-noon')
     const endingStage = native && !catalogItem?.ending && catalogItem?.category === '结局舞台'
-    const standalone = native && (hifStage || endingStage || catalogItem?.category === '独立舞台')
+    const standalone = native && (hifStage || endingStage || catalogItem?.category === '考试舞台')
     const roar = native && Boolean(next.nativeTimeline)
     const meni = mounted && next.sourceKind === 2 && Boolean(next.meni)
     const external = mounted && next.sourceKind === 2
@@ -1158,10 +1170,29 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     if (thumb) {
       thumb.classList.toggle('externalThumb',!!(external||next.externalProfile))
       if (native && catalogItem?.id) {
-        thumb.textContent = ''
-        const jacket = './covers/'+catalogItem.id+'_jacket.webp'
-        if (!thumb.style.backgroundImage.includes(jacket))
-          thumb.style.backgroundImage = `url('${jacket}'), linear-gradient(135deg, #3b82f6, #8b5cf6)`
+        const item = {id:catalogItem.id,art:stageArt[catalogItem.id]?.art}
+        const singer = catalogItem.ending?.actor || vocalCoverCharacter(next.performanceVersion,next.performanceSinger)
+        const cover = liveArt(item,singer,'jacket')
+        const url = cover.url || './covers/'+item.id+'_jacket.webp'
+        if (thumb.dataset.cover !== url || !thumb.style.backgroundImage) {
+          thumb.dataset.cover = url
+          thumb.style.backgroundImage = `url('${url}'), linear-gradient(135deg, #3b82f6, #8b5cf6)`
+        }
+        let swap = thumb.querySelector('button')
+        if (cover.alternate && catalogItem.timelineAssetKey && !catalogItem.ending) {
+          if (!swap) {
+            swap = document.createElement('button')
+            swap.type = 'button'
+            swap.className = 'artSwitch'
+            swap.innerHTML = I('layers',16)
+            thumb.replaceChildren(swap)
+          }
+          swap.title = swap.ariaLabel = cover.common ? '切换到歌手封面' : '切换到通用封面'
+          swap.onclick = () => {
+            toggleLiveArt(item.id,singer)
+            document.dispatchEvent(new Event('stage-cover-change'))
+          }
+        } else if (thumb.firstChild) thumb.replaceChildren()
       } else if (mounted) {
         thumb.style.backgroundImage = ''
         thumb.innerHTML = external || next.externalProfile ? I('layers',28) : STAGE_ICON_SVG
@@ -1201,10 +1232,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
       rosterKey = key
       roster = performerOptions(performers)
     }
-    const identities = new Set(performers.map(({label}) => {
-      const head = (label || '').split('|')[0].trim()
-      return characterName(head) || (/^[㐀-鿿·]+$/.test(head) ? head : '')
-    }).filter(Boolean))
+    const identities = new Set(performers.map(({label}) => performerName(label)).filter(Boolean))
     for (const pill of characterCounts) updateCount(pill, '已识别角色', identities.size)
     updateCount(propCount, '演出道具', next.actorPropsReady)
     const currentCast = next.presetCast ?? [0, 0]
@@ -1213,7 +1241,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     renderVenueMarks(next, standalone && !hifStage, roster, currentCast)
     if (!mounted) {
       autoFilledStage = ''
-    } else if (!standalone && !changing && next.activeStageId && autoFilledStage !== (catalogItem?.ending?.version || next.activeStageId) && roster.length > 0) {
+    } else if (!next.nativeAutoCast && !standalone && !changing && next.activeStageId && autoFilledStage !== (catalogItem?.ending?.version || next.activeStageId) && roster.length > 0) {
       const anySlotReady = cast.some((_, slot) => next.performanceActorSlots?.[slot] ?? (slot < 2 && next.actorPresetReady))
       if (anySlotReady) {
         autoFilledStage = catalogItem?.ending?.version || next.activeStageId
@@ -1319,23 +1347,25 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     })
 
     // Audio & vocal
-    const canSwitchVocal = roar && versions.length >= 2
+    examTracks = roar && !catalogItem?.ending ? catalogItem?.examTracks : null
+    vocalVersion.setAttribute('aria-label',examTracks?'考试配乐':'演出音源')
+    const canSwitchVocal = !examTracks && roar && versions.length >= 2
     const fixedVocal = !canSwitchVocal && (roar || (external && timeline && next.external?.audioReady))
     const fixedLabel = fixedVocal && !external
       ? endingSong?.ending.actorName || characterName(vocalCoverCharacter(next.performanceVersion, next.performanceSinger)) || versions[0]?.label || '固定音源'
       : '固定音源'
     vocalRow.hidden = !canSwitchVocal && !fixedVocal
     source.parentElement.hidden = !mounted || !vocalRow.hidden
-    vocalSync.hidden = vocalRow.hidden || (!fixedVocal && next.autoVocalActor === undefined)
+    vocalSync.hidden = !!examTracks || vocalRow.hidden || (!fixedVocal && next.autoVocalActor === undefined)
     const syncTitle = fixedVocal ? '固定音源，不支持切换演唱者' : '选人时自动切换音源'
     if (vocalSync.title !== syncTitle) {
       vocalSync.title = syncTitle
       autoVocalActor.setAttribute('aria-label', syncTitle)
     }
-    const versionSignature = JSON.stringify(canSwitchVocal ? versions : fixedLabel)
+    const versionSignature = JSON.stringify(examTracks ?? (canSwitchVocal ? versions : fixedLabel))
     if (vocalVersion.dataset.choices !== versionSignature) {
       vocalVersion.dataset.choices = versionSignature
-      const options = canSwitchVocal
+      const options = examTracks ? examTracks.map(([id,label])=>new Option(label,id)) : canSwitchVocal
         ? versions.map(({ id, label }) => new Option(id === '' ? '自动匹配' : label, id))
         : [new Option(fixedLabel, '')]
       if (globalThis.CSS?.supports?.('appearance', 'base-select')) {
@@ -1347,8 +1377,8 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
         vocalVersion.replaceChildren(...options)
       }
     }
-    vocalVersion.value = canSwitchVocal && !matchingSinger && !next.automaticVocal ? (next.performanceVersion ?? '') : ''
-    vocalVersion.disabled = !canSwitchVocal || changing || !next.audioReady
+    vocalVersion.value = examTracks ? next.examMusic ?? '' : canSwitchVocal && !matchingSinger && !next.automaticVocal ? (next.performanceVersion ?? '') : ''
+    vocalVersion.disabled = changing || (!examTracks && (!canSwitchVocal || !next.audioReady))
     autoVocalActor.checked = canSwitchVocal && (endingSong ? syncEndingActor : next.autoVocalActor !== false)
     autoVocalActor.disabled = !canSwitchVocal || changing || !next.actorPresetReady
 
@@ -1461,7 +1491,10 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
       sumCam.classList.toggle('on', presetCamera.checked)
     }
 
-    presetStatus.textContent = next.performanceError ||
+    const examNotice = !examTracks ? '' : next.examMusicFailed
+      ? (next.examMusicActive ? '配乐切换失败，已保留上一首。' : '游戏未能载入考试配乐，请检查游戏资源或切换曲目。')
+      : next.examMusicPending ? '正在载入原版考试配乐…' : ''
+    presetStatus.textContent = next.performanceError || examNotice ||
       (noPreset || next.presetActorsActive || next.presetCameraActive ? '' :
         '从当前摄影角色中选人，动作和镜头可分别启用。')
 
@@ -1477,8 +1510,16 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     position.disabled = play.disabled = locked
     if (prevFrame) prevFrame.disabled = locked
     if (nextFrame) nextFrame.disabled = locked
-    position.max = String(next.duration || 0)
-    if (!dragging) position.value = String(next.time || 0)
+    const clock = transportClock(next)
+    const clockType = clock.music ? 'music' : 'stage'
+    if (position.dataset.clock !== clockType) {
+      position.dataset.clock = clockType
+      position.title = clock.music ? '考试配乐进度 · 拖动只调整音乐，动作独立循环' : '舞台进度'
+      position.setAttribute('aria-label', clock.music ? '考试配乐进度' : '舞台进度')
+      updateTimeHint()
+    }
+    position.max = String(clock.duration)
+    if (!dragging) position.value = String(clock.time)
     updateTime()
     if (fpsCam) fpsCam.textContent = formatFps(next.cameraFrameRate)
     if (fpsLiveLabel) fpsLiveLabel.textContent = next.liveFrameRateRendered ? 'Live 出画' : 'Live 更新'
@@ -1545,7 +1586,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     if (lyrics && lyricsJp && lyricsZh) {
       const rawJp = (next.currentSubtitle || '').trim()
       const jp = plainLyric(rawJp)
-      const zh = rawJp ? plainLyric(lyricsDict[rawJp] || lyricsDict[jp] || '') : ''
+      const zh = rawJp ? plainLyric(next.currentSubtitleZh || lyricsDict[rawJp] || lyricsDict[jp] || '') : ''
       updateLyrics(jp, zh, mounted && next.subtitlesReady && next.subtitlesEnabled, sameStage)
     }
 
@@ -1559,7 +1600,7 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
       stageVolume.value = String(volPct)
       volLabel.textContent = `${volPct}%`
     }
-    volumePanel.title = external ? '' : roar
+    volumePanel.title = examTracks ? examNotice || (next.audioReady ? '原版考试配乐 · 按原曲循环点播放' : '未选择配乐') : external ? '' : roar
       ? next.audioReady ? (next.venueAudio ? '原版音源与舞台效果同步。' : '演出音源与舞台进度同步。')
         : (next.venueAudio ? '正在准备舞台音源。' : '当前舞台没有可播放的配套音源。')
       : '当前舞台未提供由 Stage 控制的歌曲音源'
@@ -1570,5 +1611,5 @@ export function createStageConsole({ requestStage, applyMountStatus, changeStage
     speaker.innerHTML=I(stageMute.checked?'mute':'sound',17)
   }
 
-  return { render, feedback, manualActor:()=>manualEndingActor, endingBound }
+  return { render, feedback, manualActor:()=>manualEndingActor, endingBound, switchEndingSinger }
 }

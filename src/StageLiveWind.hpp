@@ -11,7 +11,79 @@ struct LiveWind {
     using IL = UnityIl2CppBridge;
     using Sample = EnvironmentalChannels::Sample;
     SceneForces layout;
-    struct Source { void* pin; int layer; };
+    struct Source {
+        void* pin; int layer;
+        std::vector<StageWindClock::Span> windows;
+    };
+    unsigned windowBindings{}, outsideWindows{};
+    // Resolve actual control targets once. Names and output ordering are not stable.
+    void BindWindows(IL& il,void* director,void* timeline,void* getAsset,void* getCount,void* getTrack) {
+        auto& r=layout.reflect;
+        if(sources.empty() || !director || !getAsset || !getCount || !getTrack || !r.objectClass ||
+           !r.getField || !r.typeCode || !il.objectUnbox || !il.arrayLength) return;
+        auto* asset=il.Invoke(getAsset,director);
+        if(!asset || r.objectClass(asset)!=timeline) return;
+        auto* type=il.FindClass("UnityEngine.Timeline","ControlPlayableAsset");
+        auto* trackType=il.FindClass("UnityEngine.Timeline","TrackAsset");
+        auto* clipType=il.FindClass("UnityEngine.Timeline","TimelineClip");
+        auto* component=il.FindClass("UnityEngine","Component");
+        auto* go=il.FindClass("UnityEngine","GameObject");
+        auto* tr=il.FindClass("UnityEngine","Transform");
+        auto* module=GetModuleHandleW(L"GameAssembly.dll");
+        if(!module || !type || !trackType || !clipType || !component || !go || !tr) return;
+        auto box=reinterpret_cast<void*(*)(void*,void*)>(GetProcAddress(module,"il2cpp_field_get_value_object"));
+        auto returns=reinterpret_cast<void*(*)(void*)>(GetProcAddress(module,"il2cpp_method_get_return_type"));
+        auto* field=r.getField(type,"sourceGameObject");
+        auto* clips=il.classGetMethod(trackType,"get_clips",0);
+        auto* mute=il.classGetMethod(trackType,"get_mutedInHierarchy",0);
+        auto* playable=il.classGetMethod(clipType,"get_asset",0);
+        auto* start=il.classGetMethod(clipType,"get_start",0);
+        auto* duration=il.classGetMethod(clipType,"get_duration",0);
+        auto* getTransform=il.classGetMethod(component,"get_transform",0);
+        auto* root=il.classGetMethod(go,"get_transform",0);
+        auto* child=il.classGetMethod(tr,"IsChildOf",1);
+        if(!field || !box || !returns || !clips || !returns(clips) || r.typeCode(returns(clips))!=0x1d ||
+           !mute || !playable || !start || !duration || !root || !child || !getTransform) return;
+        const int count=il.ReadValue<int>(getCount,asset);
+        if(count<=0 || count>512) return;
+        for(int i=0;i<count;++i){
+            void* args[]{&i};
+            auto* track=il.Invoke(getTrack,asset,args);
+            if(!track || il.ReadBool(mute,track)) continue;
+            auto* array=il.Invoke(clips,track);
+            const auto n=array?il.arrayLength(array):0;
+            if(!n || n>4096) continue;
+            auto* pin=il.gcNew(array,true);
+            if(!pin) continue;
+            auto* data=static_cast<char*>(il.gcTarget(pin));
+            for(size_t j=0;data && j<n;++j){
+                auto* clip=reinterpret_cast<void**>(data+32)[j];
+                if(!clip || r.objectClass(clip)!=clipType) continue;
+                auto* control=il.Invoke(playable,clip);
+                if(!control || r.objectClass(control)!=type) continue;
+                auto* ref=box(field,control);
+                if(!ref || !r.objectClass(ref)) continue;
+                auto* resolve=il.classGetMethod(r.objectClass(ref),"Resolve",1);
+                void* resolver[]{director};
+                auto* target=resolve?il.Invoke(resolve,il.objectUnbox(ref),resolver):nullptr;
+                if(!target || r.objectClass(target)!=go || !layout.Alive(il,target)) continue;
+                auto* parent=il.Invoke(root,target);
+                const double t=il.ReadValue<double>(start,clip,NAN);
+                const double end=t+il.ReadValue<double>(duration,clip,NAN);
+                if(!parent || !std::isfinite(t) || !std::isfinite(end) || end<=t) continue;
+                void* test[]{parent};
+                for(auto& s:sources){
+                    auto* source=il.gcTarget(s.pin);
+                    auto* node=source?il.Invoke(getTransform,source):nullptr;
+                    if(node && (node==parent || il.ReadValue<bool>(child,node,false,test))){
+                        s.windows.push_back({t,end});
+                        ++windowBindings;
+                    }
+                }
+            }
+            il.gcFree(pin);
+        }
+    }
     std::vector<Source> sources;
     void *active{}, *typeField{}, *weight{}, *priority{}, *lateUpdate{};
     bool muted{};
@@ -29,9 +101,13 @@ struct LiveWind {
     unsigned bindingBytes{};
     std::array<int,3> linkedActors{};
     template<class Actors,class Cast> void SyncJobs(IL& il,const Actors& actors,const Cast& cast,bool seek){
-        if(!physics.Connected())return;
+        if(!physics.opened)return;
         auto& p=physics.policy;
-        p.mode=settings.mode;p.hz=settings.hz;p.interpolate=settings.interpolate;p.warm=settings.warm;
+        // Keep claiming native slots so Localify bypasses its global solver.
+        // Binding repair and wind submission must stay active in either mode.
+        p.mode=settings.mode;p.hz=settings.hz;
+        p.interpolate=p.mode!=2 && settings.interpolate;
+        p.warm=p.mode==1 && settings.warm;
         if(seek)++p.seek;
         auto& r=layout.reflect;
         for(size_t i=0;i<linkedActors.size();++i){
@@ -223,7 +299,7 @@ struct LiveWind {
     int clockOffset{-1};
     bool clockRequested{};
     bool timedDirector{};
-    void BindClock(IL& il,const GakuHostApi* host=nullptr){
+    void BindClock(IL& il){
         timedDirector=false;
         // A Campus job can run even on stages with no wind volume.
         clockRequested=!sources.empty();
@@ -268,7 +344,8 @@ struct LiveWind {
         if(!listData || offset(listData)!=header || nested<0 || nested>m-int(sizeof(void*)))return;
         listKeyOffset=a+nested;
         jobClass=job;
-        physics.Open(host);
+        Swing::Prepare(il);
+        physics.Open();
         manageClass=il.FindClass("ActorAnimation","ActorAnimationManageProperty");
         if(!manageClass)return;
         propertyGetter=il.classGetMethod(job,"get_manageProperty",0);
@@ -640,7 +717,7 @@ struct LiveWind {
     }
     bool frameValid{};
     void Clear(IL& il){
-        if(physics.active){
+        if(physics.opened){
             for(auto& slot:physics.policy.slots)slot={};
             linkedActors={};
             physics.Publish();
@@ -658,7 +735,7 @@ struct LiveWind {
         mode="idle";
         wave=steady=randomPower=0;
     }
-    bool SampleFrame(IL& il){
+    bool SampleFrame(IL& il,double seconds){
         frame={};
         wave=steady=randomPower=0;
         activeCount=0;
@@ -675,6 +752,10 @@ struct LiveWind {
             if(!layout.Alive(il,o)) continue;
             validSource=true;
             if(!il.ReadBool(active,o)) continue;
+            if(!s.windows.empty() && std::isfinite(seconds) && !StageWindClock::Active(s.windows,seconds)){
+                ++outsideWindows;
+                continue;
+            }
             float w{},p{};
             r.readField(o,weight,&w);
             r.readField(o,priority,&p);
@@ -735,11 +816,11 @@ struct LiveWind {
         return true;
     }
     template<class Actors,class Bound>
-    void Apply(IL& il,const Actors& actors,const Bound& bound){
+    void Apply(IL& il,const Actors& actors,const Bound& bound,double seconds=NAN){
         const auto prior=managerForSlot;
         managerForSlot.fill(-1);
         linked=managers=0;
-        frameValid=SampleFrame(il);
+        frameValid=SampleFrame(il,seconds);
         if(!frameValid){
             nativeApplied=nativeShared=0;
             if(enabled) ++missingSamples;
@@ -808,6 +889,8 @@ struct LiveWind {
             "},\"sources\":"+std::to_string(nativeSources ? nativeSources : sources.size())+",\"active\":"+std::to_string(activeCount)+
             ",\"wave\":"+std::to_string(wave)+R"(,"constant":)"+std::to_string(steady)+R"(,"random":)"+std::to_string(randomPower)+",\"managers\":"+std::to_string(managers)+
             R"(,"nativeSetter":)"+(nativeSetter?"true":"false")+
+            R"(,"controlWindows":)"+std::to_string(windowBindings)+
+            R"(,"outsideWindows":)"+std::to_string(outsideWindows)+
             R"(,"activeSourceMask":)"+std::to_string(activeSources)+
             R"(,"appliedSlots":)"+std::to_string(nativeApplied)+
             R"(,"sharedConflicts":)"+std::to_string(nativeShared)+

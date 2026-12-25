@@ -2,7 +2,22 @@ const path=require('path'),fs=require('fs'),assert=require('assert')
 const {chromium}=require(process.env.PLAYWRIGHT_CORE||'playwright-core')
 const root=path.resolve(process.argv[2]),installed=path.resolve(process.argv[3]||root),out=process.argv[4]
 const data=JSON.parse(fs.readFileSync(root+'/native_live_stages.json'))
+const rooms=[0,1,2,3].map(i=>'env_3d_prod_audition-0'+i+'-00-noon')
+for(const id of rooms)if(!data.stages.some(x=>x.id===id))data.stages.push({id})
 ;(async()=>{
+const {sharesEndingPerformance}=await import('../frontend/ending-session.js')
+const choices=data.endings.flatMap(c=>c.endingChoices.map(v=>({...v,number:c.id})))
+let shared=0, separate=0
+for(const a of choices)for(const b of choices){
+ if(a===b)continue
+ const sameSong=a.number===b.number&&a.artId===b.artId
+ const reuse=sharesEndingPerformance(a,b)
+ assert.equal(reuse,sameSong&&a.timeline===b.timeline,a.version+' -> '+b.version)
+ if(reuse)shared++
+ else if(sameSong)separate++
+}
+assert.deepEqual([shared,separate],[494,546])
+console.log('PASS ending singer pairs',shared,separate)
 const browser=await chromium.launch({executablePath:'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
 try{
 const page=await browser.newPage({viewport:{width:1200,height:1020}})
@@ -20,24 +35,27 @@ await page.addInitScript(ids=>{
  window.read=()=>state
  window.setState=fields=>Object.assign(state,fields)
  window.chrome.webview={addEventListener:(n,f)=>{if(n==='message')cb=f},postMessage:({id,method,params})=>{
- if(method==='stage.mountNative'){window.calls.push(params);state={...state,mountStatus:1,sourceKind:1,activeStageId:params.id,performanceVersion:params.version,nativeTimeline:true,duration:80,endingCameraCount:params.version.startsWith("ending-001")?0:6,endingCameraIndex:0,cameraPresetReady:true,
+ if(method==='stage.mountNative'){window.calls.push(params);state={...state,mountStatus:1,sourceKind:1,activeStageId:params.id,examMusic:params.examMusic,examMusicDuration:params.examMusic?153:0,audioTime:91,performanceVersion:params.version,nativeTimeline:true,duration:80,endingCameraCount:params.version.startsWith("ending-001")?0:6,endingCameraIndex:0,cameraPresetReady:true,
    performers:[{id:101,label:'mdl_chr_ttmr-base-0000_face'},{id:102,label:'hski'},{id:103,label:'unknown'}],
    time:0,playing:false,performancePlacements:[{ready:false,hasLayout:true,followLayout:true}],presetCast:[0,0,0],
    enabledTracks:7,availableStageTracks:7,availableLightingGroups:7,enabledLightingGroups:7,
    autoVocalActor:true,audioReady:true,actorPresetReady:true,performanceActorSlots:[true,false,false]}}
  if(method==='stage.performance.set'){
   window.ops.push(params)
+  if(params.target==='vocalVersion')state.performanceVersion=params.version
+  if(params.target==='examMusic'){state.examMusic=params.version;state.audioReady=!!params.version;state.audioTime=0;state.examMusicDuration=params.version?135:0}
   if(params.target==='actor'){state.presetCast[0]=params.actor;state.performancePlacements[0].ready=!!params.actor}
   if(params.target==='placement')Object.assign(state.performancePlacements[0],params)
   if(params.target==='autoVocalActor')state.autoVocalActor=params.enabled
  }
  if(method==='stage.console.settings'&&params.value===false)state[params.key==='track'?'enabledTracks':'enabledLightingGroups']&=~(1<<params.track)
  if(method==='stage.native.transport'){
+  if(params.operation==='seekMusic'&&params.examMusic===state.examMusic)state.audioTime=params.seconds
   if(params.operation==='seek'){state.time=params.seconds;state.playing=!params.pause}
   if(params.operation==='play')state.playing=params.value
  }
  if(method==='stage.performance.set' && params.target==='endingCamera'){window.sel=params.index;state.endingCameraIndex=params.index}
- if(method==='stage.cache.prepare')window.calls.push('wrong-cache')
+ if(method==='stage.cache.prepare'){window.prepared=params;state.failed=[]}
  const result=method==='stage.native.available'?{ids}:state
  setTimeout(()=>cb({data:{id,type:'response',ok:true,result}}),0)
  }}
@@ -45,6 +63,27 @@ await page.addInitScript(ids=>{
 await page.goto('https://local.test/index.html')
 
 await page.locator('#cards article .cardJacket').first().waitFor()
+const art=JSON.parse(fs.readFileSync(path.join(__dirname,'../frontend/stage-art.json')))
+const badges=await page.locator('#cards article').evaluateAll(cards=>cards.map(c=>[c.id,c.querySelector('.pic .liveDuration')?.textContent]))
+let timed=0
+for(const [id,text] of badges){
+ const stage=data.stages[Number(id.slice(4))]
+ const seconds=stage.duration??art[stage.id]?.duration
+ if(seconds)timed++
+ assert.equal(text,seconds?[Math.floor(seconds/60),Math.floor(seconds%60)].map(v=>String(v).padStart(2,'0')).join(':'):null,id)
+}
+assert(timed>1)
+console.log('PASS cover durations',timed)
+const order=page.getByRole('group',{name:'排序',includeHidden:true})
+await order.getByText('按时长',{exact:true}).evaluate(b=>b.click())
+const secondsById=id=>{
+ const stage=data.stages[Number(id.slice(4))]
+ return stage.duration??art[stage.id]?.duration??0
+}
+const sorted=badges.map(([id])=>id).sort((a,b)=>secondsById(b)-secondsById(a))
+await page.waitForFunction(ids=>JSON.stringify([...document.querySelectorAll('#cards article')].map(c=>c.id))===JSON.stringify(ids),sorted,{timeout:3000})
+await order.getByText('默认顺序',{exact:true}).evaluate(b=>b.click())
+console.log('PASS duration sort')
 
 async function verifyCover(ext){
  const link=page.getByRole('button',{name:'下载背景图',exact:true})
@@ -127,7 +166,22 @@ await choose(initial)
 await all()
 await defaults('')
 assert.equal(await page.locator('#cards article .meta').first().textContent(),initialInfo)
-assert.equal(await page.locator('#cards article').count(),data.stages.length)
+assert.equal(await page.locator('#cards article').count(),74)
+assert.equal(await page.locator('#cnt-all').textContent(),'74')
+assert.equal(await page.locator('#cnt-standalone').textContent(),'7')
+assert.equal(await page.locator('option[value=venue]').count(),0)
+await tab('考试舞台')
+const exams=['audition','courtyard'].map(k=>'env_3d_live_'+k+'-00-00-noon').concat('env_3d_prod_hifstage-00-00-noon',rooms)
+assert.deepEqual(await page.locator('#cards .asset').allTextContents(),exams)
+assert.equal(await modes.count(),0)
+for(const id of exams){
+ const tile=card({artId:id})
+ assert.equal(await tile.locator('.go').count(),1)
+ await tile.locator('.cardDetail').click()
+ assert.match(await page.locator('dialog .detailName p').textContent(),/站位/)
+ await page.keyboard.press('Escape')
+}
+await all()
 assert.equal(await page.locator('.fixedMode').count(),data.stages.filter(x=>x.musicTitle).length-17)
 const regularImage=await card(initial).locator('.pic img').getAttribute('src')
 assert(regularImage.endsWith('_live.webp'))
@@ -179,6 +233,7 @@ await endings()
 await choose(initial)
 await card(initial).locator('.go').click()
 await page.waitForFunction(()=>window.calls.length===1)
+assert.deepEqual(await page.evaluate(()=>window.prepared),await page.evaluate(()=>window.calls[0]))
 assert.deepEqual(await page.evaluate(()=>window.calls[0]),{id:initial.scene,version:initial.version})
 await page.waitForFunction(()=>document.querySelector('#stage-ending-camera').options.length===6)
 await page.locator('[data-page=library]').click()
@@ -211,7 +266,7 @@ const result=await page.evaluate(()=>window.read())
 assert.equal(result.performanceVersion,alt)
 await page.waitForFunction(()=>!document.querySelector('#performance-vocal-version').disabled && document.querySelector('#performance-vocal-version').value==='ending-003-ttmr-all-001')
 assert.equal(await page.locator('#console-stage-name').textContent(),'初')
-assert((await page.locator('#console-thumb').evaluate(e=>e.style.backgroundImage)).includes('covers/'+initial.artId+'_jacket.webp'))
+assert((await page.locator('#console-thumb').evaluate(e=>e.style.backgroundImage)).includes('covers/'+initial.artId+'_ttmr_jacket.webp'))
 assert.equal(result.endingCameraIndex,4)
 assert.equal(result.enabledLightingGroups,5)
 assert.equal(result.enabledTracks,6)
@@ -249,6 +304,7 @@ const autoCard=card(initial)
 await autoCard.locator('.go').click()
 await page.waitForFunction(()=>window.read().performanceVersion==='ending-001-hski-all-001'&&window.read().presetCast[0]===102)
 assert.equal(await page.locator(singer).inputValue(),'')
+const mountsBefore=await page.evaluate(()=>window.calls.length)
 await dispatch(actor,101)
 await page.waitForFunction(()=>window.read().performanceVersion==='ending-001-ttmr-all-001'&&window.read().presetCast[0]===101)
 assert.equal(await page.locator(singer).inputValue(),'')
@@ -256,6 +312,7 @@ await dispatch(singer,'ending-001-hski-all-001')
 await page.waitForFunction(()=>window.read().performanceVersion==='ending-001-hski-all-001'&&window.read().presetCast[0]===101)
 await dispatch(singer,'')
 await page.waitForFunction(()=>window.read().performanceVersion==='ending-001-ttmr-all-001'&&window.read().presetCast[0]===101)
+assert.equal(await page.evaluate(()=>window.calls.length),mountsBefore)
 for(const n of ['04','02','03','01']){
  const matched='ending-0'+n+'-ttmr-all-001'
  await dispatch('#stage-ending-version',matched)
@@ -270,10 +327,49 @@ for(const n of ['04','02','03','01']){
  await page.waitForFunction(v=>window.read().performanceVersion===v&&!document.querySelector('#performance-vocal-version').disabled,matched)
  assert.equal(await page.locator(singer).inputValue(),'')
 }
-assert(await page.evaluate(()=>!window.ops.some(x=>x.target==='vocalVersion')))
+const swaps=await page.evaluate(()=>window.ops.filter(x=>x.target==='vocalVersion'))
+assert(swaps.length>=5 && swaps.every(x=>x.version.startsWith('ending-001-')))
 console.log('PASS all four auto / explicit / auto, bound actor and ending retained')
 console.log('PASS automatic, manual and restored vocal match, stable metadata, three columns and detail alignment')
+await page.locator('[data-page=library]').click()
+await tab('考试舞台')
+for (const id of exams){
+ const bgm=card({artId:id}).locator('select[data-key^="examMusic:"]')
+ if(id.includes('courtyard'))await bgm.selectOption('sud_bgm_produce_audition-02')
+ await card({artId:id}).locator('img[data-kind=live]').first().evaluate(img=>img.decode())
+ const expected=await bgm.inputValue()
+ assert.equal(expected,'sud_bgm_produce_'+(id.includes('courtyard')?'audition-02':id.includes('hifstage')?'3rd-final-audition-01':'2nd-audition-001'))
+ await card({artId:id}).locator('.go').click()
+ await page.waitForFunction(id=>window.calls.at(-1)?.id===id,id)
+ assert.equal(await page.evaluate(()=>window.calls.at(-1).version),'')
+ assert.equal(await page.evaluate(()=>window.calls.at(-1).examMusic),expected)
+ await page.locator('.hero .visual > img').evaluate(img=>img.decode())
+ assert.equal(await page.locator('.hero .placeholder').count(),0)
+ await page.waitForFunction(v=>document.querySelector('#performance-vocal-version').value===v,expected)
+ assert.equal(await page.locator(singer+' option').count(),16)
+ await page.waitForFunction(()=>document.querySelector('#transport-position').max==='153')
+ const bar=page.locator('#transport-position')
+ assert.equal(await bar.inputValue(),'91')
+ await bar.evaluate(e=>{e.value='120';e.dispatchEvent(new Event('change',{bubbles:true}))})
+ await page.waitForFunction(()=>window.read().audioTime===120)
+ assert.equal(await page.evaluate(()=>window.read().time),0)
+ const count=await page.evaluate(()=>window.calls.length)
+ await dispatch(singer,'sud_bgm_produce_3rd-final-audition-09')
+ await page.waitForFunction(()=>window.read().examMusic==='sud_bgm_produce_3rd-final-audition-09')
+ await page.waitForFunction(()=>document.querySelector('#transport-position').max==='135')
+ assert.equal(await bar.inputValue(),'0')
+ await dispatch(singer,'')
+ await page.waitForFunction(()=>document.querySelector('#transport-position').max==='80')
+ await page.waitForFunction(()=>window.read().examMusic===''&&!document.querySelector('#performance-vocal-version').disabled)
+ await dispatch(singer,expected)
+ await page.waitForFunction(v=>window.read().examMusic===v,expected)
+ assert.equal(await page.evaluate(()=>window.calls.length),count)
+ await page.locator('[data-page=library]').click()
+ await tab('考试舞台')
+}
+console.log('PASS exam routes and version isolation')
 assert.deepEqual(errors,[])
 console.log('PASS filter entry/exit, regular Live, list, external library, mount, six cameras and playback isolation')
 }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1})
+

@@ -10,6 +10,33 @@ inline double CatchUpLiveVisual(double predicted,double audio,double duration) {
     return std::isfinite(audio) && audio<=duration && audio-predicted>.040 ? audio : predicted;
 }
 
+// A controlled director can hold its last sample while its parent keeps
+// playing. Only accept the held endpoint, not an arbitrary stalled child.
+inline bool LiveAtHeldEnd(double target, double child, double duration) {
+    return std::isfinite(duration) && duration > 0. && target >= duration &&
+           std::abs(child - duration) <= .001;
+}
+
+inline bool LiveChildDrifted(double target, double child, double duration) {
+    if (!std::isfinite(child) || child < 0.) return false;
+    if (std::abs(child - target) <= .25) return false;
+    return !LiveAtHeldEnd(target, child, duration);
+}
+
+// Tick can precede Unity animation. Accept either edge of the current
+// frame and require two consecutive outliers on the same side.
+struct LiveMasterDrift {
+    int direction{};
+    bool Observe(double previous, double target, double master, bool continuous) {
+        int side = 0;
+        if (continuous && previous >= 0 && target > previous && std::isfinite(master))
+            side = master > target + .040 ? 1 : master < previous - .040 ? -1 : 0;
+        const bool correct = side && direction == side;
+        direction = correct ? 0 : side;
+        return correct;
+    }
+};
+
 // Observe the previous Stage output at the next main tick. The loader may
 // already own EndCameraRendering. Never count elapsed ticks as draws.
 // Two passes let UI/material changes made during the first draw reach the second.
@@ -110,6 +137,8 @@ struct EngineLiveTransport {
     };
     int currentClock=2;
     double lastRequest{-1.}, observed{-1.};
+    // Only bound for independent stage tracks with DirectorWrapMode.Hold.
+    double holdEnd{};
     unsigned corrections{};
 
     // Unity PlayableHandle and PlayableGraph are versioned value types.
@@ -235,12 +264,14 @@ struct EngineLiveTransport {
         }
         observed = il.template ReadValue<double>(time, director, NAN);
         if (!std::isfinite(observed)) { RestoreRate(il); return false; }
-        const bool drift = running && !first && std::abs(observed - seconds) > .25;
+        const bool held = running && !first && !seek && seconds >= lastRequest &&
+            LiveAtHeldEnd(seconds, observed, holdEnd);
+        const bool drift = running && !first && !held && std::abs(observed - seconds) > .25;
         const bool preparedResume = releasing && change && !paused && !first && !seek &&
             StageStartGate::Matches(observed,seconds) && StageStartGate::Matches(lastRequest,seconds);
         const bool reposition = !freeze && !preparedResume &&
             (seek || change || drift || (paused && seconds != lastRequest));
-        if (drift) RestoreRate(il);
+        if (drift || held) RestoreRate(il);
         else if (!paused && !seek && !first && !change && seconds>lastRequest)
             Follow(il,director,observed-seconds);
         // No zero-delta Evaluate on running frames. The engine samples the

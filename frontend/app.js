@@ -1,4 +1,5 @@
-import { bindEnding, matchEndingSinger } from './ending-session.js'
+import { transportClock } from './transport-clock.js'
+import { bindEnding, matchEndingSinger, sharesEndingPerformance } from './ending-session.js'
 import { endingCover, endingCategory, songCatalog, inCategory, findEnding, place } from './ending-songs.js'
 import { attachFreeCamera } from './free-camera.js'
 import { createStageConsole, vocalCoverCharacter } from './stage-console.js'
@@ -52,6 +53,30 @@ let lastStatus = null
 let cameraConnecting = Boolean(webview)
 let firstStatusFailed = false
 
+function mountFailureMessage(reason) {
+  switch (reason) {
+    case 'missing-environment':
+      return '未检测到摄影背景，相关资源可能缺失或损坏。请先校验游戏资源完整性，补齐缺失文件后重新进入摄影模式，再载入舞台。'
+    case 'ambiguous-environment':
+      return '检测到多个摄影背景，无法确定当前背景。请退出摄影模式，重新选择背景后再试。'
+    case 'motion-read-failed':
+    case 'motion-owner-mismatch':
+      return '摄影背景交接未完成。请重新进入摄影模式，等待背景和人物显示后再试。详情见 GakuLoader 日志。'
+    default:
+      return '舞台未能显示，详细原因见 GakuLoader 日志。'
+  }
+}
+
+function updateSceneLight(snapshot) {
+  const light = document.getElementById('stage-scene-light')
+  const connected = snapshot?.outsidePhotography === false
+  const message = connected ? '已正常连接' : '支持摄影模式。请进入摄影场景，等待人物和背景显示。'
+  if (light.title === message) return
+  light.dataset.connected = String(connected)
+  light.textContent = connected ? '场景已连接' : '场景未连接'
+  light.title = message
+  light.setAttribute('aria-label', message)
+}
 function stageNotice() {
   if (!webview) return '请在 GakuLoader 中打开面板'
   if (busy || lastStatus?.mountStatus === 2) return '正在对接中…'
@@ -134,7 +159,6 @@ const cachePercent = document.getElementById('stage-cache-percent')
 const cacheLog = document.getElementById('stage-cache-details')
 let cacheRepairRun = null
 let mountNoticePhase = ''
-let transfer = null
 
 document.getElementById('stage-cache-close').addEventListener('click', () => {
   dismissNotice(cacheNotification)
@@ -154,60 +178,6 @@ function renderCacheNotice(summary, percent, activity = '', log = '', showProgre
     const atEnd = cacheLog.scrollTop + cacheLog.clientHeight >= cacheLog.scrollHeight - 4
     cacheLog.textContent = log
     if (atEnd) cacheLog.scrollTop = cacheLog.scrollHeight
-  }
-}
-
-function transferProgress(status, total, completed) {
-  const { activity, current, receivedBytes = 0, currentSize = 0 } = status
-  if (activity === 'importing') {
-    transfer = null
-    return { percent: null, detail: '下载已校验，正在写入 Octo：' + current }
-  }
-  if (activity !== 'downloading' || !currentSize) {
-    transfer = null
-    return { percent: null, detail: '' }
-  }
-  const now = Date.now()
-  if (transfer?.name !== current || transfer.bytes !== receivedBytes)
-    transfer = { name: current, bytes: receivedBytes, changedAt: now }
-  if (!receivedBytes) return { percent: null, detail: '正在等待下载服务器：' + current }
-  const unit = currentSize >= 1048576 ? 1048576 : 1024
-  const bytes = `${(receivedBytes / unit).toFixed(2)} / ${(currentSize / unit).toFixed(2)} ${unit === 1024 ? 'KB' : 'MB'}`
-  if (now - transfer.changedAt > 4000)
-    return { percent: null, detail: '等待继续接收：' + current + '（' + bytes + '）' }
-  const fraction = Math.min(1, receivedBytes / currentSize)
-  return { percent: total ? Math.min(99, Math.floor((completed + fraction) * 100 / total)) : null,
-    detail: '正在下载：' + current + '（' + bytes + '）' }
-}
-
-function cacheFileList(names, status = {}) {
-  const completed = (status.repaired ?? 0) + (status.failed?.length ?? 0)
-  const failed = new Set(status.failed)
-  return names.map((name, index) => {
-    const step = failed.has(name) ? '补齐失败' : index < completed ? '已补齐'
-      : status.working && status.current === name ? '正在补齐' : '待补齐'
-    return step + '  ' + name
-  }).join('\n')
-}
-
-function renderCacheReport(status) {
-  if (status.error) {
-    renderCacheNotice(status.error, null, '', cacheFileList(status.missing, status), false)
-  } else if (!status.working) {
-    const summary = status.missing.length
-      ? `已补齐 ${status.repaired} 项，失败 ${status.failed.length} 项。`
-      : `已检查 ${status.checked} 项，游戏缓存完整。`
-    renderCacheNotice(summary, null, '', cacheFileList(status.missing, status), false)
-  } else if (status.phase === 'repair') {
-    const completed = status.repaired + status.failed.length
-    const progress = transferProgress(status, status.missing.length, completed)
-    renderCacheNotice('检查到文件缺失，正在下载文件', progress.percent, progress.detail,
-      cacheFileList(status.missing, status))
-  } else {
-    const detail = status.searching ? `正在搜索其他缓存目录，已扫描 ${status.scanned} 个条目`
-      : status.current ? '正在校验：' + status.current : '正在读取依赖清单'
-    renderCacheNotice(status.total ? `正在检查游戏缓存（${status.checked}/${status.total}）` : '正在检查游戏缓存',
-      null, detail, '', false)
   }
 }
 
@@ -233,37 +203,88 @@ function renderMountCacheNotice(snapshot) {
     return
   }
   const completed = status.repaired + status.failed.length
-  const progress = transferProgress(status, status.missing.length, completed)
-  const detail = progress.detail || `发现 ${status.missing.length} 份缺件，正在准备下载`
-  renderCacheNotice(message, progress.percent, detail, cacheFileList(status.missing, status))
+  const total=status.missing.length
+  const percent=total?Math.min(99, Math.floor(completed*100/total)):null
+  renderCacheNotice(message,percent,`已处理 ${completed} / ${total} 项`)
 }
 
-function checkAndRepairGameCache() {
-  showNotice(cacheNotification)
-  if (cacheRepairRun) return cacheRepairRun
-  cacheRepair.disabled = true
-  const initial = { working: true, checked: 0, total: 0, repaired: 0, missing: [], failed: [] }
-  renderCacheReport(initial)
-  cacheRepairRun = (async () => {
-    let status = await requestStage('stage.cache.repair')
-    while (status.working) {
-      renderCacheReport(status)
-      await new Promise(resolve => window.setTimeout(resolve, 400))
-      status = await requestStage('stage.cache.status')
-    }
-    renderCacheReport(status)
-    return status
-  })().catch(error => {
-    renderCacheReport({ ...initial, working: false, error: error.message })
-    throw error
-  }).finally(() => {
-    cacheRepair.disabled = false
-    cacheRepairRun = null
+const currentRepair = document.getElementById('stage-cache-current')
+const cacheConfirm = document.getElementById('cache-confirm')
+let failedMount = null
+
+function currentRepairTarget(){
+  if(lastStatus?.outsidePhotography || lastStatus?.mountStatus===2 || lastStatus?.externalProfile || lastStatus?.sourceKind===2 && lastStatus.mountStatus===1)return null
+  if(failedMount)return failedMount
+  if(!activeStageId)return null
+  return {id:activeStageId,version:lastStatus.performanceVersion||''}
+}
+function syncRepairButtons(){
+  const locked=busy || !!cacheRepairRun || lastStatus?.mountStatus===2
+  currentRepair.disabled=locked || !currentRepairTarget()
+  cacheRepair.disabled=locked
+}
+function confirmCacheDownload(count, bytes){
+  const units=['B','KB','MB','GB','TB']
+  const n=Math.min(4,Math.max(0,Math.floor(Math.log10(bytes)/3)))
+  const size=(Math.ceil(bytes/1000**n*100)/100).toLocaleString('zh-CN')
+  document.getElementById('cache-estimate').textContent=`需修补 ${count} 项资源，预计下载 ${size} ${units[n]}。`
+  dismissNotice(cacheNotification)
+  cacheConfirm.returnValue=''
+  return new Promise(resolve=>{
+    cacheConfirm.addEventListener('close',()=>resolve(cacheConfirm.returnValue==='download'),{once:true})
+    cacheConfirm.showModal()
   })
-  return cacheRepairRun
 }
 
-cacheRepair.addEventListener('click', () => void checkAndRepairGameCache().catch(() => {}))
+async function runCachePass(method,params={}){
+  let status=await requestStage(method,params)
+  while(status.working){
+    if(status.scope && status.scope!=='library')throw new Error('其他舞台任务正在进行，请稍后重试。')
+    if(status.phase==='repair'){
+      const done=status.repaired+status.failed.length
+      renderCacheNotice(`正在修补游戏资源（${done}/${status.missing.length}）`,Math.floor(done*100/Math.max(1,status.missing.length)))
+    }else renderCacheNotice(`正在检查游戏资源（${status.checked}/${status.total}）`,null,'','',false)
+    await new Promise(resolve=>window.setTimeout(resolve,400))
+    status=await requestStage('stage.cache.status')
+  }
+  if(status.error)throw new Error(status.error)
+  if(status.scope!=='library')throw new Error('检查结果已失效，请重新检查。')
+  return status
+}
+async function checkAndRepairGameCache(){
+  showNotice(cacheNotification)
+  renderCacheNotice('正在检查所有内置舞台的游戏资源',null,'','',false)
+  const plan=await runCachePass('stage.cache.check')
+  if(!plan.missing.length){
+    renderCacheNotice(`已检查 ${plan.checked} 项，游戏缓存完整，无需下载。`,null,'','',false)
+    return
+  }
+  if(!plan.confirmation || !Number.isSafeInteger(plan.missingBytes) || plan.missingBytes<=0)
+    throw new Error('无法确定预计下载量，请检查插件版本。')
+  if(!await confirmCacheDownload(plan.missing.length,plan.missingBytes))return
+  showNotice(cacheNotification)
+  renderCacheNotice('正在复核下载清单',null,'','',false)
+  const result=await runCachePass('stage.cache.repair',{confirmation:plan.confirmation})
+  renderCacheNotice(`已修补 ${result.repaired} 项，失败 ${result.failed.length} 项。`,null,'','',false)
+}
+cacheRepair.addEventListener('click',()=>{
+  if(busy || cacheRepairRun)return
+  cacheRepairRun=checkAndRepairGameCache().catch(error=>{
+    showNotice(cacheNotification)
+    renderCacheNotice(error.message,null,'','',false)
+  }).finally(()=>{cacheRepairRun=null;syncRepairButtons()})
+  syncRepairButtons()
+})
+currentRepair.addEventListener('click',async()=>{
+  const target=currentRepairTarget()
+  if(!target || busy || cacheRepairRun)return
+  cacheLog.textContent=''
+  const ok=await changeStage('stage.mountNative',target,undefined,!failedMount && playingAuto)
+  if(ok && !lastStatus?.mountOctoRepair?.failed?.length && !lastStatus?.mountOctoRepair?.error){
+    showNotice(cacheNotification)
+    renderCacheNotice(lastStatus?.performanceError || '已重新检查并载入当前舞台。',null,'','',false)
+  }
+})
 
 async function repairCurrentStage({ activeStageId: id, performanceVersion: version = '' }) {
   // Remount through native preparation and the selected dependency manifests only.
@@ -329,6 +350,8 @@ function applyMountStatus(snapshot) {
   const vocalChanged = snapshot.performanceSinger !== lastStatus?.performanceSinger ||
     snapshot.performanceVersion !== lastStatus?.performanceVersion
   if (!lastStatus) showLoading('initialStatus')
+  updateSceneLight(snapshot)
+  if(vocalChanged || snapshot.activeStageId!==lastStatus?.activeStageId)resetLiveArt(snapshot.activeStageId)
   lastStatus = snapshot
   renderCap(snapshot.frameRate)
   renderAA(snapshot.antialiasing)
@@ -336,6 +359,8 @@ function applyMountStatus(snapshot) {
   showLoading('vocal', snapshot.vocalSwitchPending ? '正在切换演出音源' : '')
   const previous = activeStageId
   activeStageId = snapshot.sourceKind === 1 && snapshot.mountStatus === 1 ? snapshot.activeStageId : ''
+  if(snapshot.outsidePhotography || (!busy && previous!==activeStageId && (activeStageId || snapshot.mountStatus===0)))failedMount=null
+  syncRepairButtons()
   if (locateActive) locateActive.hidden = !activeStageId
   if (muteSceneBgm && snapshot.muteSceneBgm !== undefined) {
     muteSceneBgm.checked = Boolean(snapshot.muteSceneBgm)
@@ -348,6 +373,10 @@ function applyMountStatus(snapshot) {
   const regular = !choice && stages.find(stage => stage.id === activeStageId)
   const item = choice ? {...card, id: choice.artId, ending: choice}
     : regular?.ending ? {...regular, ending:undefined, version:snapshot.performanceVersion, duration:regular.regularDuration} : regular
+  if(item?.examTracks && typeof snapshot.examMusic==='string' && item.examMusic!==snapshot.examMusic){
+    item.examMusic=snapshot.examMusic
+    queueStageRender()
+  }
   updateTopStatus(snapshot, item)
   const versions=choice ? card.endingChoices.filter(v=>v.number===choice.number).map(v=>({id:v.version,label:v.actorName}))
     : performanceVersions[activeStageId] ?? []
@@ -384,8 +413,7 @@ async function settledStatus(snapshot, showCacheNotice) {
 
 async function prepareNativeTimeline(params, name) {
   const state = lastStatus ?? await requestStage('stage.status')
-  // Local ending bundles are complete files, not delta-cache requests.
-  if (!state.timelinePreparation || stages.some(x=>x.endingChoices?.some(v=>v.scene===params.id && v.version===params.version))) return
+  if (!state.timelinePreparation) return
   let status = await requestStage('stage.cache.prepare', params)
   const started = performance.now()
   while (status.working) {
@@ -403,8 +431,12 @@ async function prepareNativeTimeline(params, name) {
 export async function changeStage(method, params = {}, beforeMount, autoEnding=false) {
   if (busy) return false
   const unloading = method === 'stage.unmount'
+  if (!unloading && lastStatus?.outsidePhotography) return false
   const showCacheNotice = method === 'stage.mountNative'
   busy = true
+  failedMount=null
+  let retryTarget=showCacheNotice?{id:params.id,version:params.version||''}:null
+  syncRepairButtons()
   mountingNative = showCacheNotice
   ++generation
   pendingStageId = params.id ?? (unloading ? activeStageId : '')
@@ -414,6 +446,8 @@ export async function changeStage(method, params = {}, beforeMount, autoEnding=f
   const lastBound=lastStatus?.presetCast?.[0]
   const prior=previous&&previous.number===targetEnding.number ? lastStatus : null
   const manual=previous ? stageConsole.manualActor() : undefined
+  if (method==='stage.mountNative' && item?.examTracks && !params.version)
+    params={...params,examMusic:item.examMusic}
   const name = item ? title(item) : params.fileName || (method === 'stage.mountMeniGeometry' ? 'Meni Shuki Rush' : lastStatus?.externalPackageName) || '外部舞台'
   const loadingText = name + (unloading ? ' · 正在卸载舞台' : ' · 正在载入舞台')
   showLoading('mount', loadingText)
@@ -426,7 +460,6 @@ export async function changeStage(method, params = {}, beforeMount, autoEnding=f
       if (cacheRepairRun) await cacheRepairRun
       cacheRepair.disabled = true
       mountNoticePhase = ''
-      transfer = null
       await prepareNativeTimeline(params, name)
       showLoading('mount', loadingText)
       await Promise.race([
@@ -437,29 +470,42 @@ export async function changeStage(method, params = {}, beforeMount, autoEnding=f
     if (beforeMount) await beforeMount()
     let result = await settledStatus(await requestStage(method, params, method==='stage.external.playPackage'?30000:5000), showCacheNotice)
     if (result.mountStatus===1 && targetEnding) {
+      let lateSinger
       // The photography roster may only become readable after the first mount.
       if(autoEnding){
         const matched=matchEndingSinger(item,targetEnding.number,result,manual??(previous?lastBound:undefined))
         if(matched && matched.version!==targetEnding.version){
-          targetEnding=matched
-          result=await settledStatus(await requestStage(method,{id:matched.scene,version:matched.version}),showCacheNotice)
+          if(sharesEndingPerformance(targetEnding,matched)){
+            lateSinger=matched
+          }else{
+            targetEnding=matched
+            const rematch={id:matched.scene,version:matched.version}
+            retryTarget=rematch
+            await prepareNativeTimeline(rematch,name)
+            result=await settledStatus(await requestStage(method,rematch),showCacheNotice)
+          }
         }
       }
-      result=await bindEnding(requestStage,result,targetEnding,prior,manual)
+      result=await bindEnding(requestStage,result,targetEnding,prior,manual,lateSinger)
+      if(lateSinger)result=await requestStage('stage.performance.set',{target:'vocalVersion',version:lateSinger.version})
       stageConsole.endingBound(targetEnding.version,manual)
       playingAuto=autoEnding
       if(previews.has(item.id))previews.set(item.id,playingAuto?autoKey(targetEnding.number):targetEnding.version)
     }else playingAuto=false
     applyMountStatus(result)
+    if (!unloading && result.outsidePhotography && result.mountStatus === 0) {
+      dismissNotice(cacheNotification)
+      return false
+    }
     if (result.mountStatus !== (unloading ? 0 : 1)) {
       throw new Error(unloading ? '卸载未完成，详细原因见 GakuLoader 日志。'
-        : '舞台未能显示，详细原因见 GakuLoader 日志。')
+        : mountFailureMessage(result.photographyBlockReason))
     }
     if (showCacheNotice && mountNoticePhase) {
       const status = result.mountOctoRepair
       if (status?.error || status?.failed.length) {
         const summary = status.error || `舞台已接入，另有 ${status.failed.length} 项缓存补齐失败。`
-        renderCacheNotice(summary, null, '', cacheFileList(status.missing, status), false)
+        renderCacheNotice(summary, null, '', status.failed.join('\n'), false)
       } else {
         dismissNotice(cacheNotification)
       }
@@ -468,6 +514,7 @@ export async function changeStage(method, params = {}, beforeMount, autoEnding=f
     return true
   } catch (error) {
     if (showCacheNotice) {
+      failedMount=retryTarget
       showNotice(cacheNotification)
       renderCacheNotice(error.message, null, '', cacheLog.textContent, false)
     } else {
@@ -477,7 +524,7 @@ export async function changeStage(method, params = {}, beforeMount, autoEnding=f
   } finally {
     busy = false
     mountingNative = false
-    if (showCacheNotice) cacheRepair.disabled = Boolean(cacheRepairRun)
+    syncRepairButtons()
     pendingStageId = ''
     showLoading('mount')
     if (lastStatus) applyMountStatus(lastStatus)
@@ -493,7 +540,9 @@ function refreshMountedCard() {
   requestStage('stage.status').then(snapshot => {
     if (epoch === generation && !busy) applyMountStatus(snapshot)
   }).catch(() => {
-    if (epoch !== generation || busy || lastStatus || firstStatusFailed) return
+    if (epoch !== generation || busy) return
+    updateSceneLight(null)
+    if (lastStatus || firstStatusFailed) return
     firstStatusFailed = true
     showLoading('initialStatus', '正在重试读取舞台状态')
     queueStageRender()
@@ -526,6 +575,7 @@ async function downloadStage(item) {
 }
 
 import { I } from './icons.js'
+import { liveArt, toggleLiveArt, resetLiveArt } from './live-art.js'
 import media from './stage-art.json'
 import { stageCharacters } from './stage-console.js'
 
@@ -537,21 +587,36 @@ const needsDownload=i=>available&&!available.has(stages[i].ending?.scene??stages
 const esc=t=>String(t??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const btn=(a,t,c='',title='')=>`<button data-do="${a}" class="${c}" ${title?'title="'+esc(title)+'" aria-label="'+esc(title)+'"':''}>${t}</button>`
 const ib=(a,k,title,c='')=>btn(a,I(k),'icon '+c,title)
-const categoryText=x=>x.external?x.builtin?'内置':'已导入':x.category.replace(/(.+)舞台$/,(_,s)=>['结局','独立'].includes(s)?s+'舞台':s.trim())
+const categoryText=x=>x.external?x.builtin?'内置':'已导入':x.category.replace(/(.+)舞台$/,(_,s)=>['结局','考试'].includes(s)?s+'舞台':s.trim())
 const title=x=>x.musicTitle||x.displayName
 function endingTitle(song,choice=song.ending){
  return choice?[title(song),'结局 '+choice.number,choice.actorName].join(' · '):title(song)
 }
 const artist=x=>x.category==='角色个人曲舞台'?x.displayName.split(' #')[0]:categoryText(x)
 const fmt=t=>[Math.floor(t/60),Math.floor(t%60)].map(v=>String(v).padStart(2,'0')).join(':')
+function coverSinger(i){
+ const x=stages[i]
+ return (x.versions?.length>1 && versions[i]) || covers[i] || versions[i] || ''
+}
+function coverSwitch(i){
+ const x=stages[i]
+ if(x.ending || !x.timelineAssetKey || !x.art?.some(k=>k.endsWith('_live')))return ''
+ return btn('toggleArt:'+i,'通用封面','artSwitch','切换封面')
+}
 const art=(i,kind='live')=>{
  const x=stages[i]
- const key=x.ending ? (x.autoEnding?'':x.ending.actor) : (linkedVocal(x)?'':covers[i])||versions[i]||''
+ if(x.examCover && kind==='live')return x.examCover
+ if(!x.ending)return liveArt(x,coverSinger(i),kind).url
+ const key=x.autoEnding?'':x.ending.actor
  if(x.ending&&kind==='live')return endingCover(x.ending)
  if(!x.art?.includes(kind))return ''
  return './covers/'+x.id+'_'+(key&&x.art.includes(key+'_'+kind)?key+'_':'')+kind+'.webp'
 }
 const picture=(i,k='live')=>art(i,k)?`<img alt="${esc(endingTitle(stages[i]))}" loading="lazy" data-art="${i}" data-kind="${k}" width="${k==='live'?16:1}" height="${k==='live'?9:1}" src="${art(i,k)}">`:`<div class="placeholder p${i%3}">${I(stages[i].external?'layers':'sun',40)}</div>`
+document.addEventListener('stage-cover-change',()=>{
+ if(lastStatus)applyMountStatus(lastStatus)
+ renderStages()
+})
 const current=()=>stages[S.active]
 const day=x=>x.timeOfDay?I(x.timeOfDay==='夜晚'?'moon':'sun',14)+x.timeOfDay:''
 const meta=x=>`<span class="meta">${esc(artist(x))}${day(x)?'<em></em>'+day(x):''}</span>`
@@ -567,14 +632,14 @@ const hero=()=>{
  if(!x)return '<div class="notice">'+(stageNotice() || '未接入舞台 · 选择下方舞台后即可打开控制台')+'</div>'
  const scene=picture(S.active)
  const jacket=art(S.active,'jacket')?picture(S.active,'jacket'):scene
- return `<section class="hero">
+ return `<section class="hero">${coverSwitch(S.active)}
  <div class="heroAmbient" aria-hidden="true">${jacket}</div>
  <div class="visual" aria-hidden="true"><div class="heroGlow">${scene}</div>${scene}</div>
  <div class="heroText"><div class="eyebrow">${I('wave',19)}当前舞台</div>
  <div class="heroTitle"><h1 class="stageTitle">${esc(title(x))}</h1>${detailButton(S.active)}</div>
  <div class="sub">${x.musicTitle?esc(x.ending?x.ending.actorName+' · 结局 '+x.ending.number:artist(x))+'<em></em>':''}${x.external?'外部舞台':x.category==='角色个人曲舞台'?'角色个人曲':x.musicTitle?'内置舞台':categoryText(x)}${day(x)?'<em></em>'+day(x):''}</div>
  <div class="row">${btn('console','进入控制台'+I('arrow',16),'primary')+btn('locate','定位舞台','soft locateStage','定位当前舞台')+btn('unmount','卸载舞台','danger quickUnload','卸载当前舞台')}
- ${lastStatus?.duration?btn('play','<span class="playIcon"></span><span class="now"></span><span class="separator">/</span>'+fmt(lastStatus.duration)+'<b id="shortBar"></b>','mini','播放或暂停'):''}</div></div></section>`
+ ${transportClock(lastStatus).duration?btn('play','<span class="playIcon"></span><span class="now"></span><span class="separator">/</span>'+fmt(transportClock(lastStatus).duration)+'<b id="shortBar"></b>','mini','播放或暂停'):''}</div></div></section>`
 }
 function stageAction(i){
  const name=title(stages[i])
@@ -609,7 +674,7 @@ function cards(){
  $('#cards').className=S.list?'playlist':'tiles'
  $('#cards').innerHTML=result.map((i,index)=>{
   const x=stages[i],active=S.active===i, need=needsDownload(i)
-  const selectable=x.ending||x.versions?.length>1||x.coverOptions
+  const selectable=x.examTracks||x.ending||x.versions?.length>1||x.coverOptions
   const pick=selectable?'<div class="pick">'+I(x.coverOptions?'layers':'mic',15)+(voice(i,true)||options(i,true))+'</div>':x.musicTitle?'<div class="pick">'+I('mic',15)+'<span class="fixedSource">原版音源'+(x.slots?' · '+esc(String(x.slots))+'人':'')+'</span></div>':''
   const save=ib('save:'+i,'heart',saved.has(stages[i].id)?'取消收藏':'收藏 '+title(x),'save '+(saved.has(stages[i].id)?'liked':''))
   const action=x.referenceOnly?'':stageAction(i)
@@ -630,7 +695,7 @@ function cards(){
   }
   return `<article class="${active?'active':''}" id="card${i}">
    <div class="tile">
-   <span class="pic">${picture(i)}${x.duration?'<time class="liveDuration">'+fmt(x.duration)+'</time>':''}${active?btn('console:'+i,I('wave',14)+'已接入'+I('right',12),'badge activeLink','打开控制台'):x.referenceOnly?'<span class="badge">待核对</span>':need?'<span class="badge">需下载</span>':''}</span>
+   <span class="pic">${picture(i)}${coverSwitch(i)}${x.duration?'<time class="liveDuration">'+fmt(x.duration)+'</time>':''}${active?btn('console:'+i,I('wave',14)+'已接入'+I('right',12),'badge activeLink','打开控制台'):x.referenceOnly?'<span class="badge">待核对</span>':need?'<span class="badge">需下载</span>':''}</span>
    <span class="caption">${jacket?'<span class="cardJacket">'+jacket+'</span>':''}<span class="cardCopy">${label}${meta(x)}${asset}</span>${performanceMode(i)}</span></div>
    <div class="cardActions">${pick||'<div class="pick staticPick">'+I(x.motionDuration?'wave':'person',15)+(x.motionDuration?'角色动作轨':x.venueAudio?'摄影站位 · 原版音源':'摄影站位')+'</div>'}${action}</div>${save}
   </article>`
@@ -642,6 +707,9 @@ function linkedVocal(x){
 }
 function options(i,compact=false){
  const x=stages[i]
+ if(x.examTracks){
+  return select('examMusic:'+i,'考试配乐',x.examTracks,x.examMusic,compact)
+ }
  if(x.ending){
   const actors=x.endingChoices.filter(v=>v.number===x.ending.number)
   if(actors.length===1)return '<span class="fixedSource">'+esc(x.ending.actorName)+'</span>'
@@ -719,13 +787,13 @@ function details(i){
  const footer=active?(S.view==='library'?btn('locate','定位舞台','soft')+btn('unmount','卸载舞台','danger','卸载并还原背景')+btn('console','进入控制台','primary'):'')
   :x.referenceOnly?'':btn('close','取消','soft')+(needsDownload(i)?btn('download:'+i,I('download')+'下载舞台','primary'):btn('mount:'+i,'载入舞台'+I('arrow',16),'primary'))
  dialog.dataset.stage=i
- modal('舞台详情',`<div class="preview stageArt">${picture(i)}
+ modal('舞台详情',`<div class="preview stageArt">${picture(i)}${coverSwitch(i)}
   <span class="stageState">${I(active?'wave':needsDownload(i)?'download':'layers',15)}${status}</span>
   ${art(i)?ib('backgroundDownload:'+i,'download','下载背景图','starStage backgroundDownload'):''}
   ${ib('save:'+i,'heart',saved.has(x.id)?'取消收藏':'收藏','starStage '+(saved.has(x.id)?'liked':''))}
  </div>
  <div class="row detailName">${art(i,'jacket')?'<div class="jacket">'+picture(i,'jacket')+'</div>':''}
- <div class="break"><h3>${esc(title(x))}</h3><p>${esc(x.ending?['结局 '+x.ending.number,x.autoEnding?'自动匹配':x.ending.actorName,place(x.ending)].join(' · '):x.musicTitle?x.displayName:categoryText(x))}</p></div></div>
+ <div class="break"><h3>${esc(title(x))}</h3><p>${esc(x.ending?['结局 '+x.ending.number,x.autoEnding?'自动匹配':x.ending.actorName,place(x.ending)].join(' · '):x.category==='考试舞台'?x.association:x.musicTitle?x.displayName:categoryText(x))}</p></div></div>
  ${facts.length?'<dl class="stageFacts">'+facts.join('')+'</dl>':''}
   ${x.endingChoices?performanceMode(i):''}${options(i)}
  ${x.referenceOnly?'<p>结局版本待核对，暂时无法接入。</p>':''}
@@ -739,7 +807,7 @@ function details(i){
   preview.addEventListener('error',update)
   update()
  }
- syncVocalSelectors(i)
+ syncStageArt(i)
 }
 function detailButton(i,kind='detailCue'){
  return btn('detail:'+i,'详情',kind,title(stages[i])+' · 查看舞台详情')
@@ -854,7 +922,9 @@ function locateStage(){
   previews.set(stages[S.playing].id,playingPreview(stages[S.playing]))
   renderStages()
  }
- const card=$(id),box=card.getBoundingClientRect(),inset=pinTop+shelf.offsetHeight
+ const card=$(id)
+ if(!card)return
+ const box=card.getBoundingClientRect(),inset=pinTop+shelf.offsetHeight
  const target=scrollY+box.top-inset-Math.max(0,(innerHeight-inset-box.height)/2)
  const top=Math.max(0,Math.min(target,document.documentElement.scrollHeight-innerHeight))
  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -887,7 +957,7 @@ function voice(i){
  return x.versions.length>1?select('voice:'+i,'演出音源',choices,x.version,true):''
 }
 let heroKey=''
-const keyForHero=()=>[lastStatus?.performanceVersion,lastStatus?.mountStatus,lastStatus?.activeStageId,lastStatus?.externalPackageName,lastStatus?.duration,lastStatus?.mountStatus===1?'':stageNotice()].join('/')
+const keyForHero=()=>[lastStatus?.performanceVersion,lastStatus?.mountStatus,lastStatus?.activeStageId,lastStatus?.externalPackageName,transportClock(lastStatus).duration,lastStatus?.mountStatus===1?'':stageNotice()].join('/')
 // Coalesce asynchronous startup responses without delaying user actions.
 let stageRenderFrame = null, stageRenderTimer
 function queueStageRender(){
@@ -938,6 +1008,7 @@ function renderStages(){
   syncStageArt(i)
  }
  cards()
+ stages.forEach((_,i)=>syncCoverButtons(i))
 
  for(const b of $$('#cards .go')) b.disabled=busy||!webview||b.dataset.do==='wait'||(b.dataset.do==='retry'&&!availabilityError)||(!!download&&b.dataset.do.startsWith('download'))
  for(const b of $$('#cards select')) b.disabled=busy||(b.dataset.key==='voice:'+S.active&&$('#performance-vocal-version').disabled)
@@ -988,8 +1059,9 @@ function syncPlayer(){
  const mini=$('.hero .mini')
  if(mini){
   mini.disabled=$('#transport-play').disabled
-  mini.querySelector('.now').textContent=fmt(lastStatus.time||0)
-  $('#shortBar').style.width=Math.min(100,100*(lastStatus.time||0)/lastStatus.duration)+'%'
+  const clock=transportClock(lastStatus)
+  mini.querySelector('.now').textContent=fmt(clock.time)
+  $('#shortBar').style.width=Math.min(100,100*clock.time/clock.duration)+'%'
   if(mini.dataset.state!==String(lastStatus.playing)){
    mini.dataset.state=String(lastStatus.playing)
    mini.querySelector('.playIcon').innerHTML=I(lastStatus.playing?'pause':'play',14)
@@ -1045,6 +1117,41 @@ const capStatus=$('#cap-status')
 const capOptions=[...capTray.querySelectorAll('[data-cap]')]
 const capLabel=mode=>capOptions.find(option=>option.dataset.cap===mode)?.textContent ?? '未知'
 let capSaving=false, capError=''
+let swingNoticeKey='', swingNotifiedRun=''
+function renderSwingOwner(rt,runId){
+ const conflict=rt?.route==='conflict'
+ const coordinated=rt?.route==='legacy'||rt?.route==='policy'
+ const label=conflict?'物理协调失败':rt?.mismatch?'物理设置未完全生效':rt?.route==='stage'?'Stage 独立运行':
+  coordinated?'Stage 设置优先':'仅影响舞台演员'
+ $('#swing-owner').textContent=label
+ const normal=rt?.service&&rt.localify&&(rt.fix===1||coordinated)
+ const run=runId||'legacy'
+ const key=conflict?'conflict':rt?.mismatch?'mismatch':normal?'normal-'+run:''
+ if(key===swingNoticeKey)return
+ swingNoticeKey=key
+ const notice=$('#swing-notice')
+ if(key==='normal-'+run){
+  let seen=swingNotifiedRun===run
+  if(!seen){
+   try{
+    const storage=runId?localStorage:sessionStorage
+    seen=storage.getItem('stage.swingNotifiedRun')===run
+    if(!seen)storage.setItem('stage.swingNotifiedRun',run)
+   }catch{} // Keep page-level deduplication when storage is unavailable.
+  }
+  swingNotifiedRun=run
+  if(seen){
+   notice.hidden=true
+   notice.textContent=''
+   return
+  }
+ }
+ notice.hidden=!key
+ notice.textContent=!key?'':conflict?'无法取得舞台物理控制权，已避免重复计算。请检查 Loader 和物理插件版本。':
+  rt.mismatch?'舞台物理未完全按 Stage 设置运行。请检查物理服务、频率和插值状态。':
+  (rt.fix===1?'检测到 Localify 已开启摆动物理修正。':'检测到 Localify 物理服务。')+
+  '舞台角色优先使用 Stage 设置，退出后恢复原控制。'
+}
 function renderCap(state){
  const sharp=$('#fsr-sharp')
  sharp.disabled=capSaving||!state?.fsr
@@ -1056,10 +1163,11 @@ function renderCap(state){
  $('#fsr-status').textContent=state?.ssaa?'关闭':scaleStatus
  const mode=state?.mode ?? 'game'
  const rt=lastStatus?.swingRuntime, wind=lastStatus?.actorRuntime?.wind
- const physical=state?.physics??0
+ renderSwingOwner(rt,lastStatus?.gameRunId)
+ const physical=state?.physics??2
  const frequency=physical===1?state.hz:60
  const sampling=physical!==2&&rt?.service&&rt.ready&&rt.bound&&rt.responding&&lastStatus.playing&&rt.rate>0
- $('#swing-target').textContent=physical===2?'原生':frequency+' Hz'
+ $('#swing-target').textContent=physical===2?'原生':physical===3?'≤60 Hz':frequency+' Hz'
  $('#swing-actual').textContent=sampling?rt.rate+' Hz':physical!==2&&rt?.bound&&lastStatus.playing?'等待采样':'—'
  $('#swing-interval').textContent=sampling?(1000/rt.rate).toFixed(2)+' ms':'—'
  $('#cap-effective').textContent=state?.fallback?'等待物理响应 · 暂限 60 FPS':
@@ -1068,13 +1176,15 @@ function renderCap(state){
  $('#swing-fixed').hidden=physical!==1
  $('#swing-gain').hidden=state?.wind!==2
  for(const el of capTray.querySelectorAll('[data-setting]')){
-  el.setAttribute('aria-pressed',String(Number(el.dataset.value)===(state?.[el.dataset.setting]??0)))
+  const selected=el.dataset.setting==='physics'?physical:(state?.[el.dataset.setting]??0)
+  el.setAttribute('aria-pressed',String(Number(el.dataset.value)===selected))
   el.disabled=capSaving||(["fsr","ssaa"].includes(el.dataset.setting)&&state?.[el.dataset.setting]==null)
  }
  for(const key of ['warm','interpolate']){
   const el=$('#swing-'+key)
-  el.disabled=physical===2||capSaving
-  el.checked=state?.[key]??true
+  const enabled=physical!==2&&(key!=='warm'||physical===1)
+  el.disabled=!enabled||capSaving
+  el.checked=enabled&&(state?.[key]??true)
  }
  for(const key of ['percent','hz']){
   const el=$('#swing-'+key)
@@ -1087,6 +1197,7 @@ function renderCap(state){
   option.disabled=capSaving||!state
  }
  capStatus.textContent=capError || (!state?'等待插件连接':
+  physical===3&&rt?.mismatch?'物理服务未完整支持上限模式，请检查版本及插值状态。':
   physical!==2&&rt?.bound&&rt.ready&&rt.responding&&state.interpolate&&rt.smooth===false?'姿态插值暂不可用':'')
  capStatus.hidden=!capStatus.textContent
 }
@@ -1342,6 +1453,11 @@ document.addEventListener('click',e=>{
  if(!b)return
  const [action,id]=b.dataset.do.split(':'),i=Number(id),x=stages[i]
  switch(action){
+ case 'toggleArt':
+  toggleLiveArt(x.id,coverSinger(i))
+  syncStageArt(i)
+  if(i===S.playing)applyMountStatus(lastStatus)
+  return
  case 'detail':
   if(b.closest('#hero') && S.playing===i && S.active!==i){
    previews.set(x.id,playingPreview(x))
@@ -1386,7 +1502,15 @@ function syncVocalSelectors(i){
   if(picker.value!==stages[i].version)picker.value=stages[i].version
  }
 }
+function syncCoverButtons(i){
+ const state=liveArt(stages[i],coverSinger(i))
+ for(const b of $$('[data-do="toggleArt:'+i+'"]')){
+  b.hidden=!state.alternate
+  b.textContent=b.title=b.ariaLabel=state.common?'歌手封面':'通用封面'
+ }
+}
 function syncStageArt(i){
+ syncCoverButtons(i)
  for(const img of $$('img[data-art="'+i+'"]')){
   if(i!==S.active && img.closest('#hero'))continue
   const url=art(i,img.dataset.kind)
@@ -1403,6 +1527,16 @@ document.addEventListener('change',e=>{
  const el=e.target
  if(!el.dataset.key)return
  const [k,id]=el.dataset.key.split(':'),i=Number(id),x=stages[i]
+ if(k==='examMusic'){
+  if(!busy && x.examTracks.some(([v])=>v===el.value)){
+   if(i===S.active){
+    requestStage('stage.performance.set',{target:'examMusic',version:el.value})
+     .then(applyMountStatus).catch(error=>{libraryFeedback(error.message);renderStages()})
+   }else x.examMusic=el.value
+  }
+  renderStages()
+  return
+ }
  if(k==='mode'||k==='ending'){
   if(busy){renderStages();return}
   const actor=x.ending?.actor||versions[i]||covers[i]
@@ -1419,6 +1553,8 @@ document.addEventListener('change',e=>{
   if(i===S.active&&v?.version===lastStatus?.performanceVersion){
    setEndingAutomatic(autoEnding)
    if(detail)details(i)
+  }else if(i===S.active&&sharesEndingPerformance(x.endingChoices.find(e=>e.version===lastStatus?.performanceVersion),v)){
+   stageConsole.switchEndingSinger(v.version,autoEnding)
   }else if(i===S.active){
    void changeStage('stage.mountNative',{id:v?.scene??x.id,version:v?.version??selectedVersions.get(x.id)??''},undefined,autoEnding)
   }else{
@@ -1428,6 +1564,7 @@ document.addEventListener('change',e=>{
   return
  }
  if(k==='cover'){
+  resetLiveArt(x.id)
   covers[i]=el.value
   for(const s of $$('select[data-key="cover:'+i+'"]'))s.value=el.value
  }else if(k==='voice'){
@@ -1441,6 +1578,7 @@ document.addEventListener('change',e=>{
    syncVocalSelectors(i)
    return
   }
+  resetLiveArt(x.id)
   selectedVersions.set(x.id,el.value)
   x.version=el.value
   versions[i]=vocalCoverCharacter(el.value)
@@ -1484,6 +1622,7 @@ document.querySelectorAll('[data-page]').forEach(tab => {
   tab.addEventListener('click', () => showStagePage(tab.dataset.page))
 })
 document.getElementById('top-active-pill')?.addEventListener('click', () => showStagePage('console'))
+updateSceneLight(null)
 document.getElementById('page-reload')?.addEventListener('click', () => window.location.reload())
 
 document.querySelectorAll('[data-library]').forEach(tab => {
@@ -1543,19 +1682,19 @@ fetch('./native_live_stages.json').then(response => {
   if (!response.ok) throw new Error('无法读取内部舞台目录。')
   return response.json()
 }).then(data => {
-  stages=songCatalog(data).map(x=>({...media[x.id],...x,coverOptions:x.coverOptions?.length>1?x.coverOptions:null}))
+  stages=songCatalog(data,media).map(x=>({...x,coverOptions:x.coverOptions?.length>1?x.coverOptions:null}))
   const navLibBadge = document.getElementById('nav-lib-badge')
-  if (navLibBadge) navLibBadge.textContent = String(stages.length)
+  if (navLibBadge) navLibBadge.textContent = String(stages.filter(item=>inCategory(item,'ALL')).length)
   if (lastStatus) applyMountStatus(lastStatus)
   for (const [id, name] of Object.entries({
     'cnt-all': 'ALL',
     'cnt-all-live': '全员 Live 舞台',
     'cnt-solo': '角色个人曲舞台',
     'cnt-unit': '组合曲舞台',
-    'cnt-standalone': '独立舞台',
+    'cnt-standalone': '考试舞台',
     'cnt-ending': '结局舞台',
   })) {
-    document.getElementById(id).textContent = String(name === 'ALL' ? stages.length : stages.filter(item => inCategory(item,name)).length)
+    document.getElementById(id).textContent = String(stages.filter(item => inCategory(item,name)).length)
   }
   if (stages.length) queueStageRender()
 }).catch(error => { libraryFeedback(error.message) }).finally(() => showLoading('catalog'))

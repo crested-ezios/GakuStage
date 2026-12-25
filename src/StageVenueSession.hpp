@@ -51,8 +51,11 @@ struct StageVenueSession {
 
     // Call this only after the Live bundle and its single scene path are ready.
     template<class Host>
-    bool Begin(Host& host, std::wstring_view target, int session, int background) {
-        if (OwnsTransition() || !EnvironmentName(target) || !session || !background ||
+    bool Begin(Host& host, std::wstring_view target, int session, int background, bool external = false) {
+        // External scene names come from the selected bundle, never from the room restore path.
+        const bool valid = external ? !target.empty() && target != L"Photography" &&
+            target.find_first_of(L"/\\:") == std::wstring_view::npos : EnvironmentName(target);
+        if (OwnsTransition() || !valid || !session || !background ||
             session == background || !host.Safe(session, background)) return false;
         const bool active = host.Active() == background;
         if (active && !host.Activate(session)) return false;
@@ -121,7 +124,9 @@ struct StageVenueSession {
         if (!host.OnlyEnvironment(0)) {
             const int restored = host.Room();
             if (!restored || !host.OnlyEnvironment(restored)) { Finish(host); return Result::Done; }
-            if (wasActive && !host.Activate(restored)) {
+            // A Unity scene alone does not prove that the game's loader owns it.
+            if ((phase==Phase::Restoring && !host.RestoredByOwner(restored)) ||
+                (wasActive && !host.Activate(restored))) {
                 host.ResumeObserver();
                 phase = Phase::Broken;
                 return Result::Failed;

@@ -30,6 +30,7 @@
 #include "NativeOctoDownload.hpp"
 #include "StageResources.hpp"
 #include "StageVenueSession.hpp"
+#include "PhotographyHandoff.hpp"
 
 namespace GakuStage {
 
@@ -121,6 +122,8 @@ struct UnityIl2CppBridge {
     void* mLoadSceneAsync = nullptr;
     void* mUnloadSceneAsync = nullptr;
     void* mSceneGetName = nullptr;
+    void* mSceneGetPath = nullptr;
+    void* mSceneLoaded = nullptr;
     void* mSceneCount = nullptr;
     void* mSceneAt = nullptr;
     void* mGoGetScene = nullptr;
@@ -255,6 +258,8 @@ struct UnityIl2CppBridge {
             mSceneAt = classGetMethod(cSceneMgr, "GetSceneAt", 1);
         }
         if (cScene) {
+            mSceneGetPath = FindMethodWithParams(cScene, "GetPathInternal", 1, "Int32");
+            mSceneLoaded = FindMethodWithParams(cScene, "GetIsLoadedInternal", 1, "Int32");
             mSceneGetName = FindMethodWithParams(cScene, "GetNameInternal", 1, "Int32");
         }
         if (cGo) {
@@ -337,6 +342,30 @@ struct UnityIl2CppBridge {
         return *reinterpret_cast<int32_t*>(objectUnbox(boxed));
     }
 };
+
+// Only at admission and transition boundaries. Unknown activity is never dormant.
+inline int RoomActivity(UnityIl2CppBridge& il, int scene) {
+    auto* go = il.FindClass("UnityEngine", "GameObject");
+    auto* active = go ? il.classGetMethod(go, "get_activeInHierarchy", 0) : nullptr;
+    if (!active) return -1;
+    bool all = true;
+    void* args[]{il.typeGetObject(il.classGetType(go)), &all};
+    auto* list = args[0] ? il.Invoke(il.mFindObjectsOfType, nullptr, args) : nullptr;
+    auto* pin = list ? il.gcNew(list, true) : nullptr;
+    if (!pin) return -1;
+    int result = -1;
+    auto** items = reinterpret_cast<void**>(static_cast<char*>(list) + 32);
+    for (uintptr_t i = 0, n = il.arrayLength(list); i < n; ++i) {
+        if (!items[i] || il.ReadSceneHandle(items[i]) != scene) continue;
+        auto* value = il.Invoke(active, items[i]);
+        auto* raw = value && il.objectUnbox ? il.objectUnbox(value) : nullptr;
+        if (!raw) { result = -1; break; }
+        result = *static_cast<const bool*>(raw) ? 1 : 0;
+        if (result) break;
+    }
+    il.gcFree(pin);
+    return result;
+}
 
 // One page-file-backed timeline, never a path in Assets. The offline
 // worker writes it before publication. Unity gets its own pinned copy.
@@ -427,19 +456,23 @@ struct LiveBundleMountRunner {
         }
         return incomplete ? -1 : disabled;
     }
+    int dormantRoom{}, dormantOwner{};
+    std::wstring dormantName;
     int32_t expectedBackground = 0;
     int32_t hiddenBackgroundScene = 0;
     bool replaceBackground = true;
     StageVenueSession venue;
     int photographyOwner{};
     bool independentLive{};
+    bool externalVenue{};
+    bool UsesVenue() const { return independentLive || externalVenue; }
     const char* venueFailure{};
     std::wstring roomName;
-    std::string roomLoadKey;
+    #include "PhotographyRoomLoader.inl"
     enum class SceneAction { RemoveRoom, Load, Reject };
 
     SceneAction NextSceneAction() const {
-        if (!independentLive) return SceneAction::Load;
+        if (!UsesVenue()) return SceneAction::Load;
         if (!replaceBackground || !photographyOwner) return SceneAction::Reject;
         if (!venue.OwnsTransition()) return SceneAction::RemoveRoom;
         return venue.phase == StageVenueSession::Phase::Vacant && venue.SameOwner(photographyOwner)
@@ -812,6 +845,8 @@ struct LiveBundleMountRunner {
             return true;
         }
     } observer;
+    #include "PhotographyLayout.inl"
+
     struct VenueHost {
         LiveBundleMountRunner& runner;
         UnityIl2CppBridge& il;
@@ -825,6 +860,7 @@ struct LiveBundleMountRunner {
             return collision.Ready(il,room,log);
         }
         void ResumeObserver() {
+            runner.roomLoader.Release(il);
             auto& parts=runner.observer.collision.parts;
             // An unload that never started or failed leaves the old room intact.
             if (parts.handle && parts.owner==Owner() && Loaded(parts.original))
@@ -856,7 +892,12 @@ struct LiveBundleMountRunner {
                 void* a[]{&scene};
                 const auto name = ReadString(il.Invoke(il.mSceneGetName, nullptr, a));
                 if (name.empty()) return false;
-                if (!name.starts_with(L"env_3d_")) continue;
+                const bool mountedExternal = runner.externalVenue && scene == runner.mountedSceneHandle &&
+                    name == runner.sceneName;
+                if (!mountedExternal && !name.starts_with(L"env_3d_")) continue;
+                if (scene == runner.dormantRoom && scene != expected && !mountedExternal &&
+                    name == runner.dormantName && Owner() == runner.dormantOwner &&
+                    Active() != scene && RoomActivity(il, scene) == 0) continue;
                 if (found || scene != expected) return false;
                 found = scene;
             }
@@ -879,7 +920,7 @@ struct LiveBundleMountRunner {
             if (active != background && active != owner) return Fail("当前活动场景不属于摄影会话。");
 
             // The player strips Application.CanStreamedLevelBeLoaded. Verify the
-            // actual streamed scene and reuse its Unity path for additive reload.
+            // actual streamed scene before asking the photography loader to restore it.
             auto* bundle = runner.FindLoadedBundleByName(il, name);
             if (!bundle) return Fail("未找到已加载的摄影背景资源包，无法确认背景可恢复。");
             auto* paths = il.Invoke(il.mGetAllScenePaths, bundle);
@@ -893,8 +934,6 @@ struct LiveBundleMountRunner {
                 restorePath = std::move(path);
             }
             if (restorePath.empty()) return Fail("摄影背景资源包中未找到当前场景的恢复路径。");
-            const auto utf8 = std::filesystem::path(restorePath).u8string();
-            runner.roomLoadKey.assign(utf8.begin(), utf8.end());
             runner.roomName = name;
             // Reject any room containing an actor or a UI root, including inactive objects.
             for (auto* type : {il.FindClass("Campus.Common", "CampusActorController"),
@@ -924,15 +963,30 @@ struct LiveBundleMountRunner {
             return runner.opHandle != nullptr;
         }
         bool Remove(int id) {
+            if(!runner.roomLoader.Capture(il,Owner(),id,runner.roomName))
+                return Fail("原版摄影加载器与当前房间不一致，已保留原背景。");
+            if(log && log->write) {
+                auto msg="[GakuStage] Photography loader captured room="+std::to_string(id);
+                log->write(log->context,GAKU_LOG_INFO,msg.c_str());
+            }
             if (runner.observer.handle && !runner.observer.collision.Visit(il,id,false,log,runner.observer.scene))
                 return Fail("无法保存摄影房间碰撞状态，已保留原摄影背景。");
             void* args[]{&id};
             return Keep(il.Invoke(il.mUnloadSceneAsync, nullptr, args)) || Fail("无法开始卸载摄影背景。");
         }
         bool Reload() {
-            int additive = 1;
-            void* args[]{il.stringNew(runner.roomLoadKey.c_str()), &additive};
-            return args[0] && Keep(il.Invoke(il.mLoadSceneAsync, nullptr, args));
+            return runner.roomLoader.Start(il,runner.venue.owner,runner.venue.room,runner.roomName);
+        }
+        bool RestoredByOwner(int room) {
+            auto& loader=runner.roomLoader;
+            const int actual=loader.Owns(il,runner.venue.owner)?loader.Current(il,il.gcTarget(loader.loaderPin)):0;
+            const bool ok=!loader.failed && actual==room;
+            if(log && log->write && !runner.observer.collision.preparedRoom){
+                auto msg="[GakuStage] Photography loader restore old="+std::to_string(runner.venue.room)+
+                    " unity="+std::to_string(room)+" loader="+std::to_string(actual)+" success="+std::to_string(ok);
+                log->write(log->context,ok?GAKU_LOG_INFO:GAKU_LOG_WARNING,msg.c_str());
+            }
+            return ok;
         }
     };
 
@@ -1276,7 +1330,7 @@ struct LiveBundleMountRunner {
                 break;
             }
         }
-        const bool independent = independentLive;
+        const bool independent = UsesVenue();
         if (independent && venue.phase != StageVenueSession::Phase::Environment) return false;
         if (independent ? bgSceneHandle != 0 : !bgSceneHandle) return false;
 
@@ -1861,6 +1915,7 @@ struct LiveBundleMountRunner {
             if (log && log->write) log->write(log->context, level, message);
         };
         DetachForPhotographyExit(il, log);
+        if (roomLoader.Pending(il)) return 2;
         if (opHandle) {
             void* request = il.gcTarget(opHandle);
             if (!il.ReadBool(il.mIsDone, request)) return 2;
@@ -1959,7 +2014,7 @@ struct LiveBundleMountRunner {
             }
             if (!replacing && mountedSceneHandle &&
                 (!prepareScene || prepareScene(il, mountedSceneHandle, prepareContext)) &&
-                (!replaceBackground || ((!independentLive || venue.Commit(host, mountedSceneHandle)) &&
+                (!replaceBackground || ((!UsesVenue() || venue.Commit(host, mountedSceneHandle)) &&
                     PrepareVenueVisibility(il, log)))) {
                 report(GAKU_LOG_INFO, "[GakuStage] Stage scene and enabled renderers verified.");
                 step = Step::Active;
@@ -2099,7 +2154,7 @@ struct LiveBundleMountRunner {
                 if (!sceneName.empty() && !FindScene(il, sceneName)) {
                     const auto action = NextSceneAction();
                     if (action == SceneAction::Reject || (action == SceneAction::RemoveRoom &&
-                        !venue.Begin(host, sceneName, photographyOwner, expectedBackground))) {
+                        !venue.Begin(host, sceneName, photographyOwner, expectedBackground, externalVenue))) {
                         if (!venueFailure) venueFailure = "摄影会话或背景句柄无效，或无法激活摄影场景。";
                         const auto detail = std::string("[GakuStage] Independent venue preflight failed; owner=") +
                             std::to_string(photographyOwner) + " background=" + std::to_string(expectedBackground) +
